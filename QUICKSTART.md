@@ -1088,8 +1088,15 @@ Before deploying to production, verify:
   - Replication slot created and active
 
 - ☑ **Cluster Configuration**
-  - Fencing enabled (`fencing-enabled=true`, Pacemaker 2: `stonith-enabled=true`) with a working watchdog
-  - Fencing device configured and tested
+  - Fencing enabled (`fencing-enabled=true`, Pacemaker 2: `stonith-enabled=true`); a watchdog is only needed
+    for SBD
+  - Fencing device configured and tested; it acts from outside the node (IPMI/BMC, hypervisor), see "Choosing
+    the fence device" below
+  - Two corosync rings on independent paths: ring 1 shares no switch, VLAN, bridge or uplink with ring 0, and
+    neither ring runs over the network that carries the fence device (BMC network, hypervisor API, SBD's
+    storage network). A direct link between the nodes without a gateway is the simplest ring 1
+    (QUICKSTART_DUAL_RING_HA.md). With two VMs on one host, or both rings over one network, a full partition
+    is a single fault instead of a double one
   - Decide what happens when no fence device can confirm (dead host behind hypervisor fencing, full partition):
     by default nothing fails over until someone confirms the fence by hand. `fence_pgtwin` as the last fencing
     level lets a node that no longer reaches the other one on any connection go on alone, see "When no fence
@@ -1115,6 +1122,8 @@ Before deploying to production, verify:
 - ☑ **Testing**
   - Manual failover tested successfully
   - Automatic failover tested (node power-off)
+  - Each ring failed on its own (link down or cable pulled, not only a packet filter): no failover, the cluster
+    stays on the other ring (`corosync-cfgtool -s`)
   - Replication lag monitored (<1 second normal)
   - VIP migration verified
   - Client reconnection tested
@@ -1124,6 +1133,8 @@ Before deploying to production, verify:
   - PostgreSQL log monitoring
   - Disk space alerts (especially for WAL)
   - Replication lag alerts
+  - Alert on failed fence resources (`crm_mon`: failed monitor of the fence device) and on a ring that is down
+    (`corosync-cfgtool -s`): the cluster keeps running, but it has lost a protection until it is repaired
   - Alert on the node attribute `pgtwin-unsynced-<resource>` (`crm_mon -A`): the primary stopped waiting for
     that standby, it is no promotion candidate until it is in sync again, and a failure of the primary needs an
     operator (see below)
