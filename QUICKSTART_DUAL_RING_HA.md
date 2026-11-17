@@ -9,7 +9,8 @@
 > **Recommendations**:
 > - ✅ Use for testing and evaluation
 > - ✅ Use in environments without shared storage
-> - ⚠️ **For production**: Prefer SBD-based fencing (see main QUICKSTART.md)
+> - ⚠️ **For production**: add a fence device that acts from outside the node: IPMI/BMC on hardware
+>   servers (preferred), the hypervisor for VMs (see "Choosing the fence device" in QUICKSTART.md)
 > - ⚠️ Requires careful network configuration and testing
 > - ⚠️ Both network paths must be truly independent
 > 
@@ -21,7 +22,8 @@
 > I/O hang, soft lockup) and continues later. Without fencing Pacemaker reports such a node's
 > standby as stopped as soon as contact is lost, the primary switches to asynchronous replication
 > and can acknowledge commits that are discarded later (see `doc/DESIGN_STALL_SAFE_SYNC.md`).
-> Combine dual rings with fencing: IPMI/BMC or hypervisor fencing (seconds), or SBD.
+> Combine dual rings with fencing: IPMI/BMC or hypervisor fencing (seconds). SBD only where its disk
+> does not stand in one of the two data centres (see "Choosing the fence device" in QUICKSTART.md).
 
 ---
 
@@ -177,15 +179,16 @@ The actual problem this configuration solves is **partial network partition**:
 that stalls and continues later (paused VM, live migration, I/O hang) is not a network failure: the other node
 promotes, and the stalled node still holds the VIP and a writable PostgreSQL when it runs again. Fencing makes
 sure the new primary only takes over once the old one is gone, and it orders "standby confirmed stopped" before
-pgtwin's switch to asynchronous replication (see `doc/DESIGN_STALL_SAFE_SYNC.md`). Use IPMI/BMC or hypervisor
-fencing (fast) or SBD together with the rings.
+pgtwin's switch to asynchronous replication (see `doc/DESIGN_STALL_SAFE_SYNC.md`). Use IPMI/BMC (hardware
+servers) or hypervisor fencing together with the rings, and `fence_pgtwin` as the last level; see "Choosing the
+fence device" in QUICKSTART.md.
 
-**Watchdog**: For protection against software hangs (Pacemaker/PostgreSQL process freeze), configure watchdog-based fencing:
-```bash
-property cib-bootstrap-options: \
-    stonith-enabled=true \
-    have-watchdog=true
-```
+**Watchdog**: `have-watchdog` cannot be set by hand. Pacemaker sets it itself according to whether SBD runs and
+ignores a configured value ("Pacemaker Explained", cluster options). In a two-node cluster a watchdog only works
+together with disk-based SBD: diskless SBD resets the survivor on every loss of its peer, and
+`fencing-watchdog-timeout` with `two_node` makes the survivor assume a reset that the peer, which keeps quorum,
+never does. A frozen Pacemaker or PostgreSQL process on an otherwise working node is handled by the monitor
+timeouts and the fence device.
 
 ---
 
@@ -2250,6 +2253,8 @@ iperf3 -c 10.10.10.2
 **Recommendation**:
 - **Development/Testing**: Dual ring (no SBD) is sufficient
 - **Production**: Combine dual ring + proper fencing (IPMI, iLO, etc.)
+- **Two data centres**: SBD's disk stands in one of them, so it only makes that site the preferred one, and the
+  loss of that site becomes a full outage; see "Choosing the fence device" in QUICKSTART.md
 
 ---
 

@@ -104,6 +104,7 @@ not verified), **accepted** (breaks a rule by design).
 | C7 | Same, one side lost its gateway, `isolation_action=demote` | the side with gateway | - | cut-off side never confirms, demotes | ok | DESIGN 9.8 |
 | C8 | Cut-off primary that can still reach a fence device (`isolation_action=demote`) | - | - | it may win the fence race and then demote itself: no primary | **gap** (R3); idea: fence delay depending on the gateway | dmkif 1.8.2 section 5 |
 | C9 | `fence_pgtwin` at startup, ping attribute not yet set | - | - | never confirms (unset is not a checked gateway) | **gap** (R3) with variant A; idea: agent checks the gateway itself while the attribute is missing | dmkif 1.8.2 question 2 |
+| C10 | Primary frozen while its host (and so its fence device) hangs, `fence_pgtwin` confirmed it; it thaws into a full partition with the gateway on both sides | both | - | its own `fence_pgtwin` confirms the peer, post-stop relaxes, it acknowledges; heal as C6 | **open**, double fault; same result as C6. Ideas: peer's client-network address in `extra_addresses`; host fencing (IPMI of the VM host) as a further level | dmkif SBD reply 2026-11-17, not run |
 
 ## 6. Starts
 
@@ -154,6 +155,7 @@ affected the same way, and would be chosen by `'*'` just as readily.
 | G10 | T7 | operation | standby start waits (within its timeout) for a promote in progress instead of failing |
 | G11 | T8 | operation | documented; optionally a check in the monitor that the agent file is complete (not planned) |
 | G12 | T9 | R1 (other node's branch) | before starting as standby, compare the own end of WAL with the switch point in the primary's history file for the own timeline (divergent if the own position on that timeline is past the switch point, or the own switch point differs); then rewind with the correct history, or rebuild |
+| G13 | C10 | R2 | lab test; check whether `extra_addresses` with the peer's client-network address prevents both confirmations |
 
 ## 9. Lab results 2026-11-13
 

@@ -458,7 +458,9 @@ sudo crm cluster join -c pg1 -i <interface>
 
 Without `-y`, crmsh asks the open questions interactively. `crm cluster join` needs SSH access from node 2 to
 node 1 as root (crmsh asks for the password if no key is set up). crmsh configures corosync with `two_node: 1`,
-creates the `fence_sbd` resource and enables fencing.
+creates the `fence_sbd` resource and enables fencing. SBD keeps this quickstart self-contained (one shared disk,
+no BMC needed); for production see "Choosing the fence device" in the Production Checklist, in particular for two
+data centres.
 
 A two-node cluster needs `two_node: 1` in the `quorum` section of corosync.conf (crmsh and pcs set it; a
 hand-written corosync.conf must contain it). Check on both nodes once node 2 has joined:
@@ -1234,6 +1236,34 @@ other node has and this one lacks (it is rewound or rebuilt when it rejoins).
 
 Check the data first: `sudo -u postgres pg_controldata /var/lib/pgsql/data | grep -E "TimeLineID|checkpoint location"`
 on both nodes (higher timeline, then higher location = newer data).
+
+### Choosing the fence device
+
+A fence device must stop the other node **from outside**, so that a node that is sick, frozen or misbehaving does
+not have to cooperate:
+
+| Node | Device | Use |
+|---|---|---|
+| Hardware server | IPMI/BMC, iLO, iDRAC, switched PDU | preferred: the power is cut on hardware that does not depend on the node's operating system |
+| VM | the hypervisor (`fence_virsh`, `fence_pve`, ...) | the VM is stopped by its host |
+| VM whose host can be fenced | additionally the host's IPMI/BMC, as a further level | where the setup permits it (one cluster VM per host, nothing else on the host that must stay up): if the hypervisor does not answer, the whole host is powered off |
+| any | `fence_pgtwin` | only as the last level, see "When no fence device can confirm" |
+
+Why this is enough: if only the device is broken (BMC or hypervisor down, node healthy), nothing has to be fenced
+and the cluster keeps running; the fence resource's monitor reports the device. If the node is sick and the device
+works, the node is stopped for real and the stop is confirmed. Only both together leave a gap, and for VMs that
+gap has one common cause: a host that hangs takes its VM with it. That is why a hardware server is the safer
+choice, and why fencing the host itself closes the gap for VMs where that is possible.
+
+**SBD** relies on the sick node itself: its sbd daemon has to read the reset message or stop feeding the
+watchdog, and Pacemaker assumes the reset after `msgwait` instead of seeing it. On a VM the watchdog is emulated
+by the same host that may be the problem. SBD fits a setup in one room whose disk survives the loss of either
+node. **In two data centres it adds nothing**: the disk stands in one of them, say A, so it only makes A the
+preferred site. A cut between the sites keeps A, whether or not the clients can still reach it, and the loss of
+site A (with the disk) resets B as well: a full outage until someone acts. Two disks, one per site, do not help
+(sbd needs a majority of its disks), and a third place that fails independently of both sites is exactly what a
+two data centre setup does not have. The one arbitrator both sites share is the gateway the clients use, and that
+is what pgtwin uses (`gateway_attribute`, `isolation_action`, below).
 
 ### When no fence device can confirm
 
