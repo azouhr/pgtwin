@@ -136,6 +136,19 @@ PG_REWIND="${OCF_RESKEY_pg_bindir}/pg_rewind"
 PG_BASEBACKUP="${OCF_RESKEY_pg_bindir}/pg_basebackup"
 POSTGRES="${OCF_RESKEY_pg_bindir}/postgres"
 
+# The agent matches the text of PostgreSQL messages (a standby whose WAL was
+# removed on the primary, a standby stuck at invalid WAL, "no rewind required"
+# from pg_rewind). Translated messages never match and the repair paths never
+# run: a German standby whose WAL was recycled fails every start instead of
+# being rebuilt. Client tools inherit LC_MESSAGES (LC_ALL would override it, so
+# its value moves to LANG); the server gets lc_messages=C on its command line
+# in pgsql_start, which takes precedence over postgresql.conf and ALTER SYSTEM.
+if [ -n "${LC_ALL:-}" ]; then
+    export LANG="${LC_ALL}"
+    unset LC_ALL
+fi
+export LC_MESSAGES=C
+
 # Bound every libpq connection attempt (psql, pg_basebackup, pg_rewind; inherited
 # through run_as_pguser/setpriv). Without it a connection to an address that has
 # just moved - the VIP during a switchover, a stale ARP entry - hangs in TCP SYN
@@ -2950,14 +2963,20 @@ pgsql_monitor() {
                     # cannot see it: watch one walreceiver retry
                     # (wal_retrieve_retry_interval, default 5 s) here and ask the
                     # next start for a rebuild
-                    local wal_snap="$(dirname "${PGDATA}")/.pgtwin_walcheck.$$"
-                    snapshot_pg_logs "$wal_snap"
-                    sleep 6
-                    if standby_start_failed_for_missing_wal "$wal_snap" /dev/null; then
+                    # (the state check needs no log; the log scan is the fallback)
+                    local wal_snap="$(dirname "${PGDATA}")/.pgtwin_walcheck.$$" wal_missing=false
+                    if standby_wal_missing_on_primary; then
+                        wal_missing=true
+                    else
+                        snapshot_pg_logs "$wal_snap"
+                        sleep 6
+                        standby_start_failed_for_missing_wal "$wal_snap" /dev/null && wal_missing=true
+                        rm -f "$wal_snap"
+                    fi
+                    if [ "$wal_missing" = "true" ]; then
                         echo "WAL this standby needs has already been removed on the primary" > "$(rebuild_request_file)"
                         ocf_log warn "Standby cannot stream: WAL it needs has already been removed on the primary, the next start rebuilds it with pg_basebackup"
                     fi
-                    rm -f "$wal_snap"
                     ocf_exit_reason "Standby cannot stream from the primary on $(pgtwin_peer) for ${failure_count} monitor cycles"
                     ocf_log err "Replication failure threshold (${OCF_RESKEY_replication_failure_threshold}) exceeded: failing this instance, Pacemaker stops it and the primary stops waiting for it; the next start repairs it if it can"
                     return $OCF_ERR_GENERIC
@@ -3202,6 +3221,19 @@ ensure_primary_replication_slot() {
     [ -n "${OCF_RESKEY_slot_name}" ] || return 0
     [ -n "$primary_host" ] && [ -n "$rep_user" ] || return 1
 
+    # A slot that PostgreSQL invalidated (wal_status 'lost', after
+    # max_slot_wal_keep_size was exceeded) can never be used again: every
+    # pg_basebackup -S and every walreceiver fails on it, so the rebuild of a
+    # standby whose WAL was removed would fail forever. Drop it if no one uses
+    # it; it is recreated below.
+    result=$(run_as_pguser env ${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \
+        "SELECT slot_name, pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${OCF_RESKEY_slot_name}' AND wal_status = 'lost' AND NOT active" 2>&1)
+    if [ $? -ne 0 ]; then
+        ocf_log warn "Could not check replication slot '${OCF_RESKEY_slot_name}' for invalidation on primary ${primary_host}: ${result}"
+    elif [ -n "$result" ]; then
+        ocf_log warn "Replication slot '${OCF_RESKEY_slot_name}' on primary ${primary_host} was invalidated (WAL removed), dropped it"
+    fi
+
     # immediately_reserve: the slot has to protect WAL from the moment it exists
     local slot_sql="SELECT CASE WHEN (SELECT count(*) FROM pg_replication_slots WHERE slot_name = '${OCF_RESKEY_slot_name}') = 0 THEN (SELECT pg_create_physical_replication_slot('${OCF_RESKEY_slot_name}', true))::text ELSE 'already_exists' END"
     result=$(run_as_pguser env ${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc "${slot_sql}" 2>&1)
@@ -3289,12 +3321,86 @@ local_effective_timeline() {
     echo "$tli"
 }
 
+# Position (LSN) from which the walreceiver of this standby asks the primary
+# for WAL: the replay position of a running standby, else the end of the valid
+# WAL in the local pg_wal after the redo point (pg_waldump stops there). The
+# file names in pg_wal do not tell: recycled segments carry future names.
+standby_next_wal_lsn() {
+    local lsn cd redo tli out
+    lsn=$(run_as_pguser ${PSQL} -p ${OCF_RESKEY_pgport} -d postgres -Atc "SELECT pg_last_wal_replay_lsn()" 2>/dev/null)
+    if [[ "$lsn" =~ ^[0-9A-F]+/[0-9A-F]+$ ]]; then echo "$lsn"; return 0; fi
+    cd=$(run_as_pguser pg_controldata "${PGDATA}" 2>/dev/null) || return 1
+    redo=$(echo "$cd" | sed -n "s/^Latest checkpoint's REDO location: *//p")
+    tli=$(echo "$cd" | sed -n "s/^Latest checkpoint's TimeLineID: *//p")
+    [[ "$redo" =~ ^[0-9A-F]+/[0-9A-F]+$ ]] && [[ "$tli" =~ ^[0-9]+$ ]] || return 1
+    [ -x "${OCF_RESKEY_pg_bindir}/pg_waldump" ] || return 1
+    out=$(run_as_pguser "${OCF_RESKEY_pg_bindir}/pg_waldump" -q -p "${PGDATA}/pg_wal" -t "$tli" -s "$redo" 2>&1 | tail -1)
+    case "$out" in
+        *"could not find any WAL file"*)
+            echo "$redo" ;;                           # nothing local after the redo point
+        *"could not find file "*)
+            # a segment between the redo point and the end of the local WAL is missing:
+            # recovery asks the primary for it (start of that segment)
+            local f segsize segno value
+            f=$(echo "$out" | grep -oE '"[0-9A-F]{24}"' | tr -d '"')
+            segsize=$(echo "$cd" | sed -n 's/^Bytes per WAL segment: *//p')
+            [[ "$f" =~ ^[0-9A-F]{24}$ ]] && [[ "$segsize" =~ ^[0-9]+$ ]] && [ "$segsize" -gt 0 ] || return 1
+            segno=$(( 16#${f:8:8} * (4294967296 / segsize) + 16#${f:16:8} ))
+            value=$(( segno * segsize ))
+            printf '%X/%X\n' $(( value >> 32 )) $(( value & 0xFFFFFFFF )) ;;
+        *"error in WAL record at "*|*"could not read file"*|*"invalid "*)
+            # last position in the message: where the valid WAL ends
+            lsn=$(echo "$out" | grep -oE '[0-9A-F]+/[0-9A-F]+' | tail -1)
+            [[ "$lsn" =~ ^[0-9A-F]+/[0-9A-F]+$ ]] || return 1
+            echo "$lsn" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Returns 0 if the WAL segment this standby asks the primary for next is no
+# longer on the primary. Decided from state (standby_next_wal_lsn() against
+# a listing of the primary's pg_wal), not from the server log: it works
+# whatever language and destination (file, syslog, container stdout) the log
+# has, also while the primary still runs an older agent. Returns 1 if the
+# segment is there or if it cannot tell (archive configured, primary not
+# reachable, no permission for pg_ls_dir), so that the log scans still run.
+standby_wal_missing_on_primary() {
+    local primary_host rep_user lsn segsize per_id value segno next oldest
+    [ -f "${PGDATA}/standby.signal" ] || return 1
+    # an archive can still deliver segments the primary removed
+    [ -n "$(get_pg_config_value restore_command)" ] && return 1
+    primary_host=$(discover_promoted_node)
+    [ -n "$primary_host" ] || return 1
+    rep_user=$(get_replication_user 2>/dev/null)
+    [ -n "$rep_user" ] || return 1
+    lsn=$(standby_next_wal_lsn) || return 1
+    segsize=$(run_as_pguser pg_controldata "${PGDATA}" 2>/dev/null | sed -n 's/^Bytes per WAL segment: *//p')
+    [[ "$segsize" =~ ^[0-9]+$ ]] && [ "$segsize" -gt 0 ] || return 1
+    per_id=$(( 4294967296 / segsize ))
+    value=$(( (16#${lsn%/*} << 32) + 16#${lsn#*/} ))
+    segno=$(( value / segsize ))
+    next=$(printf '%08X%08X' $(( segno / per_id )) $(( segno % per_id )))
+    if ! oldest=$(run_as_pguser env ${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \
+        "SELECT min(right(f, 16)) FROM pg_ls_dir('pg_wal', true, false) AS f WHERE f ~ '^[0-9A-F]{24}\$'" 2>&1); then
+        ocf_log warn "Cannot list pg_wal on primary ${primary_host} as ${rep_user}, falling back to the server log: ${oldest}"
+        ocf_log warn "Fix: GRANT EXECUTE ON FUNCTION pg_ls_dir(text, boolean, boolean) TO ${rep_user}; (QUICKSTART, also needed by pg_rewind)"
+        return 1
+    fi
+    [[ "$oldest" =~ ^[0-9A-F]{16}$ ]] || return 1
+    if [[ "$next" < "$oldest" ]]; then
+        ocf_log warn "Standby needs WAL from ${lsn} (segment *${next}), the oldest segment on primary ${primary_host} is *${oldest}: it has been removed"
+        return 0
+    fi
+    return 1
+}
+
 # Remember size of every server log file before a start attempt, so that
 # standby_start_failed_for_missing_wal() can look at the lines written by
 # this attempt only (never at older ones).
 snapshot_pg_logs() {
     local snap="$1" logdir f
-    : > "$snap"
+    # first line: start time for log_destination=syslog (read back from journald)
+    echo "@since $(date +%s)" > "$snap"
     logdir=$(get_pg_log_directory)
     [ -n "$logdir" ] && [ -d "$logdir" ] || return 0
     for f in "$logdir"/*; do
@@ -3315,6 +3421,15 @@ new_pg_log_text() {
     # stderr of the postmaster: the only log when logging_collector is off
     # (truncated before every attempt, so it holds this attempt only)
     [ -s "$startlog" ] && cat "$startlog"
+    # log_destination=syslog: on systemd hosts the lines land in journald under
+    # syslog_ident (default "postgres"); without this the scans see nothing
+    local since dest ident
+    since=$(sed -n 's/^@since //p' "$snap" 2>/dev/null)
+    dest=$(get_pg_config_value log_destination)
+    if [ -n "$since" ] && [[ ",${dest}," == *,syslog,* ]] && command -v journalctl >/dev/null 2>&1; then
+        ident=$(get_pg_config_value syslog_ident)
+        journalctl -q -o cat -t "${ident:-postgres}" --since "@${since}" 2>/dev/null
+    fi
     logdir=$(get_pg_log_directory)
     [ -n "$logdir" ] && [ -d "$logdir" ] || return 0
     for f in "$logdir"/*; do
@@ -3735,7 +3850,7 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
     snapshot_pg_logs "$log_snapshot"
     : > "$start_log"
     chown "${OCF_RESKEY_pguser}" "$start_log" 2>/dev/null
-    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -w -t 60 start" >/dev/null 2>&1
+    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t 60 start" >/dev/null 2>&1
     rc=$?
 
     if [ $rc -ne 0 ]; then
@@ -3747,7 +3862,7 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
         # forever.
         local bb_reason=""
         if [ -f "${PGDATA}/standby.signal" ]; then
-            if standby_start_failed_for_missing_wal "$log_snapshot" "$start_log"; then
+            if standby_wal_missing_on_primary || standby_start_failed_for_missing_wal "$log_snapshot" "$start_log"; then
                 bb_reason="WAL required for recovery has already been removed on the primary"
             elif standby_start_stuck_at_invalid_wal "$log_snapshot" "$start_log"; then
                 bb_reason="recovery fails at the same WAL position on every retry (local WAL or control file do not match the primary's timeline)"
@@ -5009,28 +5124,11 @@ start_async_basebackup() {
     if [ -n "${OCF_RESKEY_slot_name}" ]; then
         ocf_log info "Ensuring replication slot '${OCF_RESKEY_slot_name}' exists on primary ${primary_host}"
 
-        # Idempotent slot creation: creates only if doesn't exist, using single SQL query
-        # Store SQL in variable and execute via psql, writing result to temp file to avoid command substitution
-        local slot_sql="SELECT CASE WHEN (SELECT count(*) FROM pg_replication_slots WHERE slot_name = '${OCF_RESKEY_slot_name}') = 0 THEN (SELECT pg_create_physical_replication_slot('${OCF_RESKEY_slot_name}', true))::text ELSE 'already_exists' END"
-        local slot_result_file="${state_dir}/.pgtwin_slot_result.$$"
-
-        # Note: PGPASSFILE env var doesn't work with runuser, but psql automatically uses ~/.pgpass
-        # ensure_pgpass() already ensures the file is at /var/lib/pgsql/.pgpass
-        run_as_pguser env ${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc "${slot_sql}" > "${slot_result_file}" 2>&1
-        local slot_rc=$?
-        local slot_result
-        read slot_result < "${slot_result_file}" 2>/dev/null || slot_result=""
-        rm -f "${slot_result_file}"
-
-        if [ $slot_rc -eq 0 ]; then
-            if [ "$slot_result" = "already_exists" ]; then
-                ocf_log info "Replication slot '${OCF_RESKEY_slot_name}' already exists on primary (reusing it)"
-            else
-                ocf_log info "Replication slot '${OCF_RESKEY_slot_name}' created successfully on primary"
-                ocf_log info "WAL is now protected from recycling during basebackup and standby startup"
-            fi
-        else
-            ocf_log err "Failed to ensure replication slot exists: ${slot_result}"
+        # Same helper as the start path: creates a missing slot with WAL
+        # reserved and replaces one that PostgreSQL invalidated (wal_removed),
+        # which pg_basebackup -S could never use
+        if ! ensure_primary_replication_slot "${primary_host}" "${rep_user}"; then
+            ocf_log err "Failed to ensure replication slot '${OCF_RESKEY_slot_name}' on primary ${primary_host}"
             ocf_log err "pg_basebackup will likely fail due to missing slot"
             return $OCF_ERR_GENERIC
         fi

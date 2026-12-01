@@ -488,8 +488,9 @@ pgtwin_container_exec() {
 
     # Pass the libpq connect timeout and, for remote connections, the
     # required authentication (conn_require_auth) set by pgtwin into the
-    # container (exec does not inherit the caller's environment)
-    $container_cmd exec ${PGCONNECT_TIMEOUT:+-e PGCONNECT_TIMEOUT="$PGCONNECT_TIMEOUT"} ${PGREQUIREAUTH:+-e PGREQUIREAUTH="$PGREQUIREAUTH"} "$container_name" "$@"
+    # container (exec does not inherit the caller's environment), and English
+    # messages of the PostgreSQL tools (pgtwin matches their text)
+    $container_cmd exec -e LC_MESSAGES=C ${PGCONNECT_TIMEOUT:+-e PGCONNECT_TIMEOUT="$PGCONNECT_TIMEOUT"} ${PGREQUIREAUTH:+-e PGREQUIREAUTH="$PGREQUIREAUTH"} "$container_name" "$@"
     return $?
 }
 
