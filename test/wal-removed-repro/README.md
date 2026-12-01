@@ -63,13 +63,22 @@ To compare with an older agent: `git show <rev>:pgtwin > /tmp/pgtwin.old && ./sl
 The container names are `pgp` (primary) and `pgs` (standby). Remove them with
 `podman rm -f pgp pgs; podman network rm pgnet`.
 
-## Translated server messages (`german.sh`)
+## Translated or unreadable server messages (`german.sh`)
 
-The agent matches the English text of PostgreSQL messages. With `lc_messages=de_DE` the standby logs
-`konnte keine Daten vom WAL-Stream empfangen: FEHLER: das angeforderte WAL-Segment ... wurde schon entfernt`,
-the scan never matches and every start fails with RC=1 instead of a rebuild. The line has two parts: the
-walreceiver's prefix in the standby's language and the walsender's error in the primary's language. The
-SQLSTATE of the line (`%e`) is `08P01` for any stream error, so it cannot replace the text.
+The log scans match the English text of PostgreSQL messages. With `lc_messages=de_DE` the standby logs
+`konnte keine Daten vom WAL-Stream empfangen: FEHLER: das angeforderte WAL-Segment ... wurde schon entfernt`
+and 1.8.4 fails every start with RC=1 instead of a rebuild. The line has two parts: the walreceiver's prefix
+in the standby's language and the walsender's error in the primary's language, so a primary that still runs
+an older agent (during an update) breaks the scan even when the standby runs with English messages. The
+SQLSTATE of the line (`%e`) is `08P01` for any stream error and cannot replace the text. With
+`log_destination=syslog` the scan has no file to read at all.
 
-    ./setup.sh && ./german.sh C && ./runra.sh <path-to-pgtwin> start            # fixed agent: RC=7, rebuild
-    ./setup.sh && ./german.sh de_DE.utf8 && ./runra.sh <path-to-pgtwin> start   # RC=1 with any agent
+The agent therefore decides first from state: the first segment after the standby's redo point that is
+missing in its local `pg_wal`, against the oldest segment in the primary's `pg_wal`
+(`pg_ls_dir('pg_wal', true, false)` as the replication user, granted in the QUICKSTART for `pg_rewind`).
+Without that grant it logs the fix and falls back to the log scan.
+
+    ./setup.sh && ./german.sh de_DE.utf8 && ./runra.sh <path-to-pgtwin> start   # RC=7, "Standby needs WAL segment"
+    ./setup.sh && ./german.sh C && ./runra.sh <path-to-pgtwin> start            # RC=7
+    # syslog: after german.sh append log_destination = 'syslog' to the standby's postgresql.conf: RC=7
+    # negative: slot with WAL reserved before mkstandby.sh, wrong replication password in .pgpass: RC=1

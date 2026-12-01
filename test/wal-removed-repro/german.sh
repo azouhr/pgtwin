@@ -5,8 +5,7 @@
 # Then: ./runra.sh <path-to-pgtwin> start
 #   primary C:          the fixed agent rebuilds (RC=7); 1.8.4 also rebuilds, because the
 #                       walsender's part of the error line is in the primary's language
-#   primary de_DE.utf8: RC=1 with either agent (the primary must run with English messages too,
-#                       which the fixed agent ensures when it starts that primary)
+#   primary de_DE.utf8: 1.8.4 RC=1; the fixed agent RC=7 (decides from pg_wal state, not from the log)
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 PRIMARY_LC=${1:-de_DE.utf8}

@@ -2963,14 +2963,20 @@ pgsql_monitor() {
                     # cannot see it: watch one walreceiver retry
                     # (wal_retrieve_retry_interval, default 5 s) here and ask the
                     # next start for a rebuild
-                    local wal_snap="$(dirname "${PGDATA}")/.pgtwin_walcheck.$$"
-                    snapshot_pg_logs "$wal_snap"
-                    sleep 6
-                    if standby_start_failed_for_missing_wal "$wal_snap" /dev/null; then
+                    # (the state check needs no log; the log scan is the fallback)
+                    local wal_snap="$(dirname "${PGDATA}")/.pgtwin_walcheck.$$" wal_missing=false
+                    if standby_wal_missing_on_primary; then
+                        wal_missing=true
+                    else
+                        snapshot_pg_logs "$wal_snap"
+                        sleep 6
+                        standby_start_failed_for_missing_wal "$wal_snap" /dev/null && wal_missing=true
+                        rm -f "$wal_snap"
+                    fi
+                    if [ "$wal_missing" = "true" ]; then
                         echo "WAL this standby needs has already been removed on the primary" > "$(rebuild_request_file)"
                         ocf_log warn "Standby cannot stream: WAL it needs has already been removed on the primary, the next start rebuilds it with pg_basebackup"
                     fi
-                    rm -f "$wal_snap"
                     ocf_exit_reason "Standby cannot stream from the primary on $(pgtwin_peer) for ${failure_count} monitor cycles"
                     ocf_log err "Replication failure threshold (${OCF_RESKEY_replication_failure_threshold}) exceeded: failing this instance, Pacemaker stops it and the primary stops waiting for it; the next start repairs it if it can"
                     return $OCF_ERR_GENERIC
@@ -3302,12 +3308,58 @@ local_effective_timeline() {
     echo "$tli"
 }
 
+# Returns 0 if the WAL segment this standby asks the primary for next is no
+# longer on the primary. Decided from the standby's control file, its local
+# pg_wal and a listing of the primary's pg_wal, not from the server log: it
+# works whatever language and destination (file, syslog, container stdout) the
+# log has. Returns 1 if the segment is there or if it cannot tell (archive
+# configured, primary not reachable, no permission for pg_ls_dir), so that the
+# log scans still get their turn.
+standby_wal_missing_on_primary() {
+    local primary_host rep_user cd redo segsize per_id logid seg next oldest local_wal
+    [ -f "${PGDATA}/standby.signal" ] || return 1
+    # an archive can still deliver segments the primary removed
+    [ -n "$(get_pg_config_value restore_command)" ] && return 1
+    primary_host=$(discover_promoted_node)
+    [ -n "$primary_host" ] || return 1
+    rep_user=$(get_replication_user 2>/dev/null)
+    [ -n "$rep_user" ] || return 1
+    cd=$(run_as_pguser pg_controldata "${PGDATA}" 2>/dev/null) || return 1
+    redo=$(echo "$cd" | sed -n "s/^Latest checkpoint's REDO WAL file: *//p")
+    segsize=$(echo "$cd" | sed -n 's/^Bytes per WAL segment: *//p')
+    [[ "$redo" =~ ^[0-9A-F]{24}$ ]] && [[ "$segsize" =~ ^[0-9]+$ ]] && [ "$segsize" -gt 0 ] || return 1
+    per_id=$(( 4294967296 / segsize ))
+    # Recovery replays local WAL from the redo point on; the walreceiver asks for
+    # the first segment that is not in the local pg_wal (on any timeline)
+    local_wal=$(ls "${PGDATA}/pg_wal" 2>/dev/null | grep -E '^[0-9A-F]{24}$' | cut -c9-24)
+    logid=$((16#${redo:8:8})); seg=$((16#${redo:16:8}))
+    while :; do
+        next=$(printf '%08X%08X' "$logid" "$seg")
+        echo "$local_wal" | grep -qx "$next" || break
+        seg=$((seg + 1))
+        if [ "$seg" -ge "$per_id" ]; then seg=0; logid=$((logid + 1)); fi
+    done
+    if ! oldest=$(run_as_pguser env ${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \
+        "SELECT min(right(f, 16)) FROM pg_ls_dir('pg_wal', true, false) AS f WHERE f ~ '^[0-9A-F]{24}\$'" 2>&1); then
+        ocf_log warn "Cannot list pg_wal on primary ${primary_host} as ${rep_user}, falling back to the server log: ${oldest}"
+        ocf_log warn "Fix: GRANT EXECUTE ON FUNCTION pg_ls_dir(text, boolean, boolean) TO ${rep_user}; (QUICKSTART, also needed by pg_rewind)"
+        return 1
+    fi
+    [[ "$oldest" =~ ^[0-9A-F]{16}$ ]] || return 1
+    if [[ "$next" < "$oldest" ]]; then
+        ocf_log warn "Standby needs WAL segment *${next} next, the oldest segment on primary ${primary_host} is *${oldest}: it has been removed"
+        return 0
+    fi
+    return 1
+}
+
 # Remember size of every server log file before a start attempt, so that
 # standby_start_failed_for_missing_wal() can look at the lines written by
 # this attempt only (never at older ones).
 snapshot_pg_logs() {
     local snap="$1" logdir f
-    : > "$snap"
+    # first line: start time for log_destination=syslog (read back from journald)
+    echo "@since $(date +%s)" > "$snap"
     logdir=$(get_pg_log_directory)
     [ -n "$logdir" ] && [ -d "$logdir" ] || return 0
     for f in "$logdir"/*; do
@@ -3328,6 +3380,15 @@ new_pg_log_text() {
     # stderr of the postmaster: the only log when logging_collector is off
     # (truncated before every attempt, so it holds this attempt only)
     [ -s "$startlog" ] && cat "$startlog"
+    # log_destination=syslog: on systemd hosts the lines land in journald under
+    # syslog_ident (default "postgres"); without this the scans see nothing
+    local since dest ident
+    since=$(sed -n 's/^@since //p' "$snap" 2>/dev/null)
+    dest=$(get_pg_config_value log_destination)
+    if [ -n "$since" ] && [[ ",${dest}," == *,syslog,* ]] && command -v journalctl >/dev/null 2>&1; then
+        ident=$(get_pg_config_value syslog_ident)
+        journalctl -q -o cat -t "${ident:-postgres}" --since "@${since}" 2>/dev/null
+    fi
     logdir=$(get_pg_log_directory)
     [ -n "$logdir" ] && [ -d "$logdir" ] || return 0
     for f in "$logdir"/*; do
@@ -3760,7 +3821,7 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
         # forever.
         local bb_reason=""
         if [ -f "${PGDATA}/standby.signal" ]; then
-            if standby_start_failed_for_missing_wal "$log_snapshot" "$start_log"; then
+            if standby_wal_missing_on_primary || standby_start_failed_for_missing_wal "$log_snapshot" "$start_log"; then
                 bb_reason="WAL required for recovery has already been removed on the primary"
             elif standby_start_stuck_at_invalid_wal "$log_snapshot" "$start_log"; then
                 bb_reason="recovery fails at the same WAL position on every retry (local WAL or control file do not match the primary's timeline)"
