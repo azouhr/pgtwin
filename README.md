@@ -128,6 +128,18 @@ pgtwin v1.6 introduces intelligent replication failure detection and automatic r
 | **Dynamic Node Discovery** | Discovers current primary via VIP query, node scanning, or CIB parsing |
 | **Zero-Touch Recovery** | Timeline divergence and replication breaks resolve automatically without manual intervention |
 
+**Standby whose WAL was removed on the primary**: decided from state, not from the server log. pgtwin compares
+the position the standby's walreceiver asks for (replay position, or the end of the valid local WAL from
+`pg_waldump`) with the oldest segment in the primary's `pg_wal` (`pg_ls_dir`, see QUICKSTART 1.6.1) and rebuilds
+the standby with `pg_basebackup` when it is gone. This works with any `lc_messages` and any `log_destination`
+and while the primary still runs an older pgtwin. A replication slot that PostgreSQL invalidated
+(`max_slot_wal_keep_size` exceeded) is dropped and created again before the basebackup.
+
+**English messages**: pgtwin starts PostgreSQL with `-c lc_messages=C` and runs its tools with
+`LC_MESSAGES=C`. Several repair paths match message text (`pg_rewind`, the invalid-WAL scan); with translated
+messages they never ran. The server log is therefore always English; a `lc_messages` in `postgresql.conf` has no
+effect on a pgtwin-managed instance.
+
 **New Parameters**:
 - `vip`: Virtual IP address for fast promoted node discovery (optional but recommended)
 - `replication_failure_threshold`: Monitor cycles a standby may run without streaming before it is stopped (default: 5, about 60 seconds with a 10 s monitor interval)
@@ -561,6 +573,10 @@ sudo -u postgres psql -c "SELECT pg_is_in_recovery();"  # Should be 't'
 # Check .pgpass permissions
 ls -l /var/lib/pgsql/.pgpass  # Must be 600, owner postgres
 ```
+
+A standby that logs `waiting for WAL to become available` and never catches up: check the agent's log for
+`Standby needs WAL from ...` (rebuild follows) or `Cannot list pg_wal on primary` (the `pg_ls_dir` grant from
+QUICKSTART 1.6.1 is missing; without it pgtwin falls back to scanning the server log).
 
 ### Split-Brain Scenarios
 

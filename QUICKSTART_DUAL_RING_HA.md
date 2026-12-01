@@ -835,6 +835,8 @@ sudo -u postgres pg_ctl -D /var/lib/pgsql/data start
 sudo -u postgres psql <<EOF
 CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD 'SecurePassword123';
 GRANT pg_read_all_data TO replicator;
+GRANT pg_read_all_stats TO replicator;   -- sync_state check before a promotion (QUICKSTART 1.6)
+-- pg_rewind, and pg_ls_dir also for the removed-WAL check of a standby (QUICKSTART 1.6.1)
 GRANT EXECUTE ON FUNCTION pg_ls_dir(text, boolean, boolean) TO replicator;
 GRANT EXECUTE ON FUNCTION pg_stat_file(text, boolean) TO replicator;
 GRANT EXECUTE ON FUNCTION pg_read_binary_file(text) TO replicator;

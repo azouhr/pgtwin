@@ -73,10 +73,20 @@ an older agent (during an update) breaks the scan even when the standby runs wit
 SQLSTATE of the line (`%e`) is `08P01` for any stream error and cannot replace the text. With
 `log_destination=syslog` the scan has no file to read at all.
 
-The agent therefore decides first from state: the first segment after the standby's redo point that is
-missing in its local `pg_wal`, against the oldest segment in the primary's `pg_wal`
-(`pg_ls_dir('pg_wal', true, false)` as the replication user, granted in the QUICKSTART for `pg_rewind`).
-Without that grant it logs the fix and falls back to the log scan.
+The agent therefore decides first from state: the position the walreceiver asks for (the replay position of
+a running standby, else the end of the valid local WAL after the redo point, from `pg_waldump`; the file names
+in `pg_wal` do not tell, recycled segments carry future names), against the oldest segment in the primary's
+`pg_wal` (`pg_ls_dir('pg_wal', true, false)` as the replication user, granted in the QUICKSTART for
+`pg_rewind`). Without that grant it logs the fix and falls back to the log scan, which also reads journald
+when `log_destination` includes `syslog`.
+
+A slot that PostgreSQL invalidated (`wal_status` `lost` after `max_slot_wal_keep_size`) made every rebuild
+fail ("replication slot ... has been invalidated because it exceeded the maximum reserved size"): the agent now
+drops such a slot (inactive only) before it creates it again.
+
+    # invalidated slot: before german.sh
+    podman exec pgp psql -U postgres -c "ALTER SYSTEM SET max_slot_wal_keep_size='16MB'" -c "select pg_reload_conf()" \
+      -c "select pg_create_physical_replication_slot('ha_slot', true)"
 
     ./setup.sh && ./german.sh de_DE.utf8 && ./runra.sh <path-to-pgtwin> start   # RC=7, "Standby needs WAL segment"
     ./setup.sh && ./german.sh C && ./runra.sh <path-to-pgtwin> start            # RC=7
