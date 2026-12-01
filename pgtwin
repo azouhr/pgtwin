@@ -136,6 +136,19 @@ PG_REWIND="${OCF_RESKEY_pg_bindir}/pg_rewind"
 PG_BASEBACKUP="${OCF_RESKEY_pg_bindir}/pg_basebackup"
 POSTGRES="${OCF_RESKEY_pg_bindir}/postgres"
 
+# The agent matches the text of PostgreSQL messages (a standby whose WAL was
+# removed on the primary, a standby stuck at invalid WAL, "no rewind required"
+# from pg_rewind). Translated messages never match and the repair paths never
+# run: a German standby whose WAL was recycled fails every start instead of
+# being rebuilt. Client tools inherit LC_MESSAGES (LC_ALL would override it, so
+# its value moves to LANG); the server gets lc_messages=C on its command line
+# in pgsql_start, which takes precedence over postgresql.conf and ALTER SYSTEM.
+if [ -n "${LC_ALL:-}" ]; then
+    export LANG="${LC_ALL}"
+    unset LC_ALL
+fi
+export LC_MESSAGES=C
+
 # Bound every libpq connection attempt (psql, pg_basebackup, pg_rewind; inherited
 # through run_as_pguser/setpriv). Without it a connection to an address that has
 # just moved - the VIP during a switchover, a stale ARP entry - hangs in TCP SYN
@@ -3735,7 +3748,7 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
     snapshot_pg_logs "$log_snapshot"
     : > "$start_log"
     chown "${OCF_RESKEY_pguser}" "$start_log" 2>/dev/null
-    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -w -t 60 start" >/dev/null 2>&1
+    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t 60 start" >/dev/null 2>&1
     rc=$?
 
     if [ $rc -ne 0 ]; then
