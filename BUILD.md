@@ -47,26 +47,26 @@ sudo dnf install rpm-build rpmdevtools
    ```
 
    This will create:
-   - `~/rpmbuild/RPMS/noarch/pgtwin-1.6.0-1.noarch.rpm`
-   - `~/rpmbuild/SRPMS/pgtwin-1.6.0-1.src.rpm`
+   - `~/rpmbuild/RPMS/noarch/pgtwin-<version>-0.noarch.rpm` (agent, pgtwin-migrate, fence_pgtwin, container library)
+   - `~/rpmbuild/RPMS/noarch/pgtwin-doc-<version>-0.noarch.rpm` (README, QUICKSTART, doc/)
+   - `~/rpmbuild/SRPMS/pgtwin-<version>-0.src.rpm`
 
 3. **Install RPM:**
    ```bash
-   sudo rpm -ivh ~/rpmbuild/RPMS/noarch/pgtwin-1.6.0-1.noarch.rpm
+   sudo rpm -Uvh ~/rpmbuild/RPMS/noarch/pgtwin-<version>-0.noarch.rpm
    ```
 
 ### RPM Contents
 
-The RPM package includes:
+Package `pgtwin`:
 - `/usr/lib/ocf/resource.d/heartbeat/pgtwin` - OCF resource agent
-- `/usr/share/doc/pgtwin/` - Documentation files
-  - README.md
-  - CHANGELOG.md
-  - QUICKSTART.md
-  - CHEATSHEET.md
-  - PROJECT_SUMMARY.md
-  - LICENSE
-  - VERSION
+- `/usr/lib/ocf/resource.d/heartbeat/pgtwin-migrate` - migration agent (experimental)
+- `/usr/lib/ocf/lib/heartbeat/pgtwin-container-lib.sh` - container mode library
+- `/usr/sbin/fence_pgtwin` - last-level fence agent
+- `/usr/share/doc/pgtwin/LICENSE`
+
+Package `pgtwin-doc`: README.md, CHANGELOG.md, QUICKSTART.md, CHEATSHEET.md, PROJECT_SUMMARY.md, all of
+`doc/*.md` and VERSION in `/usr/share/doc/pgtwin/`.
 
 ## Manual Installation
 
@@ -123,13 +123,11 @@ sudo rm -rf /usr/share/doc/pgtwin
 ### Creating a Release Tarball
 
 ```bash
-# Ensure VERSION file is up to date
-echo "1.6.0" > VERSION
-
-# Create tarball
+# Local builds only: OBS fetches the sources from GitHub itself (_service).
+# The tarball is a git archive of HEAD; uncommitted changes are not included.
 make tarball
 
-# Result: pgtwin-1.6.0.tar.gz
+# Result: pgtwin-1.8.5.tar.xz (Source0 of pgtwin.spec)
 ```
 
 ### Updating Version

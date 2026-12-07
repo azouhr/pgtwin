@@ -1,4 +1,6 @@
-## [Unreleased]
+## [1.8.5] - 2026-12-07
+
+Release notes: `releasenotes/RELEASE_v1.8.5.md`. Contributed by dmkif (PR #20).
 
 ### Fixed
 - **A standby whose WAL was removed on the primary was never rebuilt when PostgreSQL logs in another language**
@@ -29,6 +31,22 @@
 - README: removed-WAL rebuild decided from state, English server messages, troubleshooting line.
 - QUICKSTART 1.6.1: `pg_ls_dir` is also used for the removed-WAL check; logging note on `lc_messages=C`.
 - QUICKSTART_DUAL_RING_HA: `GRANT pg_read_all_stats TO replicator` was missing (needed since 1.8.1).
+- QUICKSTART: new section "Choosing the fence device" (fencing from outside the node: IPMI/BMC preferred,
+  the hypervisor for VMs, `fence_pgtwin` as the last level; why SBD adds only a fixed site preference in two
+  data centres). Production checklist: two corosync rings on independent paths, fail each ring on its own in
+  tests, alerts on failed fence resources and on a ring that is down.
+- QUICKSTART_DUAL_RING_HA: fencing from outside the node instead of "Prefer SBD"; the `have-watchdog=true`
+  paragraph replaced (Pacemaker sets it itself; a two-node watchdog needs disk-based SBD).
+- doc/STATE_MATRIX.md (draft): row C10 (frozen primary that thaws into a full partition) and gap G13.
+
+### Packaging
+- `pgtwin.spec` in git follows the spec used on OBS (package `pgtwin` and `pgtwin-doc`, `pgtwin-migrate` and
+  `doc/` included, changelog in `pgtwin.changes` on OBS). It also installs
+  `pgtwin-container-lib.sh`, which no package contained so far: container mode needed a manual copy. The doc
+  package takes `*.md`, so a new file in `doc/` no longer breaks the build.
+- `make tarball` builds `pgtwin-<version>.tar.xz` with `git archive` (everything the spec installs; the old
+  tarball lacked `fence_pgtwin`, so the git spec failed in `%install` since 1.8.2). `make install` also installs
+  `pgtwin-migrate`, `fence_pgtwin` and the container library.
 
 ### Tests
 - `test/wal-removed-repro/unit.sh` failed since 1.7.10 ("new_pg_log_text: command not found"): it now extracts

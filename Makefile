@@ -8,6 +8,8 @@ PREFIX ?= /usr
 LIBDIR = $(PREFIX)/lib
 DOCDIR = $(PREFIX)/share/doc/$(NAME)
 OCF_DIR = $(LIBDIR)/ocf/resource.d/heartbeat
+OCF_LIB_DIR = $(LIBDIR)/ocf/lib/heartbeat
+SBIN_DIR = $(PREFIX)/sbin
 
 # Installation paths
 INSTALL_AGENT = $(DESTDIR)$(OCF_DIR)/$(NAME)
@@ -42,6 +44,11 @@ install:
 	@echo "Installing pgtwin v$(VERSION)..."
 	install -d -m 0755 $(DESTDIR)$(OCF_DIR)
 	install -m 0755 $(NAME) $(DESTDIR)$(OCF_DIR)/$(NAME)
+	install -m 0755 $(NAME)-migrate $(DESTDIR)$(OCF_DIR)/$(NAME)-migrate
+	install -d -m 0755 $(DESTDIR)$(OCF_LIB_DIR)
+	install -m 0644 $(NAME)-container-lib.sh $(DESTDIR)$(OCF_LIB_DIR)/$(NAME)-container-lib.sh
+	install -d -m 0755 $(DESTDIR)$(SBIN_DIR)
+	install -m 0755 fence_pgtwin $(DESTDIR)$(SBIN_DIR)/fence_pgtwin
 	install -d -m 0755 $(INSTALL_DOCS)
 	install -m 0644 README.md CHANGELOG.md QUICKSTART.md CHEATSHEET.md PROJECT_SUMMARY.md LICENSE VERSION $(INSTALL_DOCS)/
 	@echo "Installation complete."
@@ -51,6 +58,9 @@ install:
 uninstall:
 	@echo "Uninstalling pgtwin..."
 	rm -f $(INSTALL_AGENT)
+	rm -f $(DESTDIR)$(OCF_DIR)/$(NAME)-migrate
+	rm -f $(DESTDIR)$(OCF_LIB_DIR)/$(NAME)-container-lib.sh
+	rm -f $(DESTDIR)$(SBIN_DIR)/fence_pgtwin
 	rm -rf $(INSTALL_DOCS)
 	@echo "Uninstallation complete."
 
@@ -66,24 +76,21 @@ test:
 	@echo "All tests passed."
 
 tarball:
-	@echo "Creating source tarball..."
-	mkdir -p $(NAME)-$(VERSION)
-	cp $(NAME) README.md CHANGELOG.md QUICKSTART.md CHEATSHEET.md PROJECT_SUMMARY.md LICENSE VERSION Makefile $(NAME).spec $(NAME)-$(VERSION)/
-	tar czf $(NAME)-$(VERSION).tar.gz $(NAME)-$(VERSION)/
-	rm -rf $(NAME)-$(VERSION)
-	@echo "Created: $(NAME)-$(VERSION).tar.gz"
+	@echo "Creating source tarball from git (HEAD)..."
+	git archive --format=tar --prefix=$(NAME)-$(VERSION)/ HEAD | xz -9 > $(NAME)-$(VERSION).tar.xz
+	@echo "Created: $(NAME)-$(VERSION).tar.xz"
 
 rpm: tarball
 	@echo "Building RPM package..."
 	mkdir -p ~/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-	cp $(NAME)-$(VERSION).tar.gz ~/rpmbuild/SOURCES/
+	cp $(NAME)-$(VERSION).tar.xz ~/rpmbuild/SOURCES/
 	cp $(NAME).spec ~/rpmbuild/SPECS/
 	rpmbuild -ba ~/rpmbuild/SPECS/$(NAME).spec
 	@echo "RPM build complete. Packages are in ~/rpmbuild/RPMS/"
 
 clean:
 	@echo "Cleaning build artifacts..."
-	rm -rf $(NAME)-$(VERSION) $(NAME)-$(VERSION).tar.gz
+	rm -rf $(NAME)-$(VERSION) $(NAME)-$(VERSION).tar.xz
 	rm -rf ~/rpmbuild/BUILD/$(NAME)-*
 	@echo "Clean complete."
 
