@@ -1,3 +1,41 @@
+## [Unreleased]
+
+### Fixed
+- **A standby whose WAL was removed on the primary was never rebuilt when PostgreSQL logs in another language**
+  (dmkif: `lc_messages=de_DE`, start loop until fail-count reached migration-threshold). The rebuild depended on
+  the English text "requested WAL segment ... has already been removed" in a server log file. The walsender's
+  part of that line is in the primary's language, so an older primary with German messages breaks it even
+  during an agent update; with `log_destination=syslog` there was no file to read. The SQLSTATE of the line is
+  `08P01` for any stream error and cannot replace the text.
+  - New state check `standby_wal_missing_on_primary()`, asked before the log scan in the start path and in the
+    standby monitor: the position the walreceiver asks for (the greater of receive and replay position of a
+    running standby: replay can lag behind receive by segments, and recovery asks the primary only after the
+    received WAL; else the end of the valid local WAL after the redo point from `pg_waldump`) against the oldest segment in the primary's
+    `pg_wal` (`pg_ls_dir('pg_wal', true, false)` as the replication user, already in the QUICKSTART for
+    `pg_rewind`). Undecided (archive configured, no grant, primary unreachable) falls back to the log scan; a
+    missing grant is logged with the GRANT.
+  - The log scans also read journald (`syslog_ident`) when `log_destination` includes `syslog`.
+  - The agent exports `LC_MESSAGES=C` (an `LC_ALL` moves to `LANG`) and starts the server with
+    `-c lc_messages=C`: `pg_rewind` ("no rewind required"), `pg_controldata` and the invalid-WAL scan also
+    match text. Container mode passes `LC_MESSAGES=C` into `podman exec`. The server log is English from now on.
+    **Clients also get English error messages** unless a database, role or session sets `lc_messages` (these rank
+    above the command line); applications that show database errors to users will notice.
+- **The rebuild failed forever on an invalidated replication slot** (`wal_status` `lost` after
+  `max_slot_wal_keep_size`, recommended since 1.7.10): `pg_basebackup -S` aborted with "can no longer access
+  replication slot", the backup was restored and the next start tried again. An inactive invalidated slot is now
+  dropped and created again (WAL reserved); the basebackup path uses the same helper as the start path.
+
+### Documentation
+- README: removed-WAL rebuild decided from state, English server messages, troubleshooting line.
+- QUICKSTART 1.6.1: `pg_ls_dir` is also used for the removed-WAL check; logging note on `lc_messages=C`.
+- QUICKSTART_DUAL_RING_HA: `GRANT pg_read_all_stats TO replicator` was missing (needed since 1.8.1).
+
+### Tests
+- `test/wal-removed-repro/unit.sh` failed since 1.7.10 ("new_pg_log_text: command not found"): it now extracts
+  that function too; journald cases added (13 checks). It reads the agent of the checkout by default
+  (`unit.sh [agent file]`).
+- `test/wal-removed-repro/german.sh`: German locale on both containers, standby with recycled WAL.
+
 ## [1.8.4] - 2026-11-16
 
 Release notes: `releasenotes/RELEASE_v1.8.4.md`.

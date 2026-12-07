@@ -89,7 +89,8 @@ synchronous_standby_names = ''         # IMPORTANT: Start with empty (async mode
 archive_mode = off                     # Enable if you need point-in-time recovery
 # archive_command = 'rsync -a %p /archive/%f || /bin/true'  # Must have error handling!
 
-# LOGGING
+# LOGGING (pgtwin starts the server with lc_messages=C: the log and client error messages are English
+# whatever is set here; ALTER DATABASE/ROLE ... SET lc_messages still applies per session)
 log_destination = 'stderr'
 logging_collector = on
 log_directory = 'log'
@@ -201,6 +202,9 @@ EOF
 - Reads system files (`pg_control`, WAL files) to calculate minimal changes
 - Without these grants: pg_rewind fails → falls back to full pg_basebackup (slow)
 - With these grants: pg_rewind succeeds → seconds instead of minutes recovery
+- `pg_ls_dir` also lets pgtwin see which WAL segments the primary still has: a standby whose WAL was removed is
+  then rebuilt with pg_basebackup whatever the language or destination of the server log. Without it pgtwin
+  logs `Cannot list pg_wal on primary` and has to rely on the English text of the server log.
 
 **Note:** These permissions are also required in `pg_hba.conf` (configured in section 1.4):
 ```
