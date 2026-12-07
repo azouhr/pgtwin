@@ -3322,12 +3322,18 @@ local_effective_timeline() {
 }
 
 # Position (LSN) from which the walreceiver of this standby asks the primary
-# for WAL: the replay position of a running standby, else the end of the valid
-# WAL in the local pg_wal after the redo point (pg_waldump stops there). The
-# file names in pg_wal do not tell: recycled segments carry future names.
+# for WAL. Running standby: the greater of receive and replay position. After
+# the walreceiver exits, recovery first replays what is already in the local
+# pg_wal and asks the primary only from the end of the received WAL, so the
+# replay position alone can lag by segments (hot-standby conflicts) and report
+# a removal the standby never runs into. pg_last_wal_receive_lsn() stays valid
+# after the walreceiver exits; greatest() skips its NULL before the first
+# stream. Stopped standby: the end of the valid WAL in the local pg_wal after
+# the redo point (pg_waldump stops there). The file names in pg_wal do not
+# tell: recycled segments carry future names.
 standby_next_wal_lsn() {
     local lsn cd redo tli out
-    lsn=$(run_as_pguser ${PSQL} -p ${OCF_RESKEY_pgport} -d postgres -Atc "SELECT pg_last_wal_replay_lsn()" 2>/dev/null)
+    lsn=$(run_as_pguser ${PSQL} -p ${OCF_RESKEY_pgport} -d postgres -Atc "SELECT greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())" 2>/dev/null)
     if [[ "$lsn" =~ ^[0-9A-F]+/[0-9A-F]+$ ]]; then echo "$lsn"; return 0; fi
     cd=$(run_as_pguser pg_controldata "${PGDATA}" 2>/dev/null) || return 1
     redo=$(echo "$cd" | sed -n "s/^Latest checkpoint's REDO location: *//p")

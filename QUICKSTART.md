@@ -89,7 +89,8 @@ synchronous_standby_names = ''         # IMPORTANT: Start with empty (async mode
 archive_mode = off                     # Enable if you need point-in-time recovery
 # archive_command = 'rsync -a %p /archive/%f || /bin/true'  # Must have error handling!
 
-# LOGGING (pgtwin starts the server with lc_messages=C: the log is English whatever is set here)
+# LOGGING (pgtwin starts the server with lc_messages=C: the log and client error messages are English
+# whatever is set here; ALTER DATABASE/ROLE ... SET lc_messages still applies per session)
 log_destination = 'stderr'
 logging_collector = on
 log_directory = 'log'

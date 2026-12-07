@@ -129,8 +129,8 @@ pgtwin v1.6 introduces intelligent replication failure detection and automatic r
 | **Zero-Touch Recovery** | Timeline divergence and replication breaks resolve automatically without manual intervention |
 
 **Standby whose WAL was removed on the primary**: decided from state, not from the server log. pgtwin compares
-the position the standby's walreceiver asks for (replay position, or the end of the valid local WAL from
-`pg_waldump`) with the oldest segment in the primary's `pg_wal` (`pg_ls_dir`, see QUICKSTART 1.6.1) and rebuilds
+the position the standby's walreceiver asks for (receive or replay position of a running standby, whichever
+is greater, or the end of the valid local WAL from `pg_waldump`) with the oldest segment in the primary's `pg_wal` (`pg_ls_dir`, see QUICKSTART 1.6.1) and rebuilds
 the standby with `pg_basebackup` when it is gone. This works with any `lc_messages` and any `log_destination`
 and while the primary still runs an older pgtwin. A replication slot that PostgreSQL invalidated
 (`max_slot_wal_keep_size` exceeded) is dropped and created again before the basebackup.
@@ -138,7 +138,11 @@ and while the primary still runs an older pgtwin. A replication slot that Postgr
 **English messages**: pgtwin starts PostgreSQL with `-c lc_messages=C` and runs its tools with
 `LC_MESSAGES=C`. Several repair paths match message text (`pg_rewind`, the invalid-WAL scan); with translated
 messages they never ran. The server log is therefore always English; a `lc_messages` in `postgresql.conf` has no
-effect on a pgtwin-managed instance.
+effect on a pgtwin-managed instance. **This also changes what clients see**: every session gets English error
+messages unless it sets its own value (`ALTER DATABASE ... SET lc_messages`, `ALTER ROLE ... SET lc_messages` or
+`SET lc_messages` rank above the command line and still apply). Applications that show database errors to users
+see English text after the update. Such settings do not affect the removed-WAL state check, which reads no
+messages; the startup and walreceiver processes, whose lines the log scans read, keep `C`.
 
 **New Parameters**:
 - `vip`: Virtual IP address for fast promoted node discovery (optional but recommended)
