@@ -33,7 +33,7 @@
 pgtwin-migrate enables **zero-downtime PostgreSQL migrations** using logical replication between two parallel clusters. While tested in development, it should be:
 - ✅ Tested thoroughly in non-production environments first
 - ✅ Used with caution in production
-- ⚠️ Experimental (pgtwin-migrate 2.1.1); the package moves to 2.x once pgtwin-migrate is considered stable
+- ⚠️ Experimental (pgtwin-migrate 2.1.2); the package moves to 2.x once pgtwin-migrate is considered stable
 
 ### Use Cases
 
@@ -512,6 +512,7 @@ sudo crm configure primitive postgres-db pgtwin \
 
 | Version | Date | Changes |
 |---------|------|---------|
+| **1.8.7** | 2026-12-08 | Security: root no longer follows symbolic links in directories of the PostgreSQL user (state files, `.pgpass` copy, PGDATA ownership, backup cleanup; any of them gave that user root); pgtwin-migrate 2.1.2: state files and cutover logs in root-only `/var/lib/pgtwin-migrate` (the cutover state file was sourced by root); container mode works again: commands run in the container via `nsenter`, Podman only, `pg_major_version` required, bare-metal nodes no longer affected by the library (dmkif, PR #21) ([release notes](releasenotes/RELEASE_v1.8.7.md)) |
 | **1.8.6** | 2026-12-08 | Security hardening: pgtwin no longer loads its container library from `/tmp` (root code execution by any local user if the library was missing; reported by dmkif); temp files only in a private directory per agent run instead of guessable names in `/tmp`; pgtwin-migrate 2.1.1: SQL with `read_only_override` now runs (postgres could not read the root-owned temp file) ([release notes](releasenotes/RELEASE_v1.8.6.md)) |
 | **1.8.5** | 2026-12-07 | A standby whose WAL was removed on the primary is rebuilt whatever the language of the server messages (decided from the primary's `pg_wal`, not from the log text; dmkif, PR #20); PostgreSQL runs with `lc_messages=C`, clients get English error messages unless a database, role or session sets its own; an invalidated replication slot is replaced; fence device guidance ([release notes](releasenotes/RELEASE_v1.8.5.md)) |
 | **1.8.4** | 2026-11-16 | With more than two cluster nodes (a second pgtwin pair for pgtwin-migrate), the peer is always the other node of `node_list` (before: the first other node of the whole cluster; acknowledged commits could be lost); `node_list` required with more than two nodes; pgtwin-migrate 2.1.0 (experimental): sanity checks, a cutover that loses no acknowledged commit, about 11 s write window ([release notes](releasenotes/RELEASE_v1.8.4.md)) |

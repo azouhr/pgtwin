@@ -1,9 +1,44 @@
-## [Unreleased]
+## [1.8.7] - 2026-12-08
 
-Contributed by dmkif. Container mode reviewed and tested on a two-node Pacemaker lab (openSUSE Tumbleweed,
-SELinux enforcing, Podman, PostgreSQL 18 image, host user UID 477, image user UID 999).
+Release notes: `releasenotes/RELEASE_v1.8.7.md`. Container mode contributed by dmkif (PR #21).
 
-### Fixed
+### Security
+- **Root no longer follows symbolic links in directories of the PostgreSQL user.** PGDATA, its parent (the
+  agent's state files) and the PostgreSQL user's home belong to that user, who could replace a file there with a
+  link. Root followed it when writing, truncating, `chown`ing or `chmod`ing, which gave the PostgreSQL user root:
+  - auto-initialisation of an empty PGDATA ran `chown postgres "$PGDATA"`: with PGDATA replaced by a link to an
+    empty root directory (e.g. `/etc/sudoers.d`) that directory went to the PostgreSQL user;
+  - the `.pgpass` copy, the pg_basebackup pid, log and rc files and the pg_ctl start log were written and
+    `chown`ed through a link (ownership of any file);
+  - marker and state files (`.pgtwin_*`) were written or `touch`ed through a link (overwrite, truncate or create
+    any file as root, e.g. `/etc/nologin`);
+  - the cleanup of old PGDATA backups parsed `ls` output into `xargs rm -rf`: a directory named
+    `data.backup.1 etc` made root remove `etc` relative to the agent's working directory;
+  - the PID in the pg_basebackup pid file (owned by the PostgreSQL user) was killed with `kill -9`.
+
+  Now: links named `.pgtwin_*` in the state directory are removed (logged) at the start of every agent run;
+  files are written with `pgtwin_write`/`pgtwin_append` (a link or non-regular file is moved out of the way,
+  the write uses `O_NOFOLLOW|O_NONBLOCK`, so a link planted in between makes it fail) and read with
+  `pgtwin_read` (`O_NOFOLLOW`) where the content decides about kill or restore; ownership changes use
+  `chown -h`, mode changes run as the PostgreSQL user; PGDATA ownership is never changed through a link (an
+  admin's link is used if its target already belongs to the PostgreSQL user, otherwise the start fails with
+  the command to run); old backups are removed with `find -exec rm -rf`; only `<PGDATA>.backup.<digits>`
+  directories of the PostgreSQL user with a `PG_VERSION` are restored; a PID is killed only if it is a
+  pg_basebackup process; renames use `mv -T`. pg_ctl output and the version checks no longer use files in the
+  state directory. Lab-tested with links at every state file, planted backup names and a PGDATA link.
+
+### pgtwin-migrate 2.1.2 (experimental)
+- **The cutover state file was sourced by root from the PostgreSQL user's home**: anything that user wrote
+  there ran as root. Migration and cutover state files and cutover logs are now in the root-only directory
+  `/var/lib/pgtwin-migrate` (before: `~postgres/.cutover_in_progress_<resource>`, `.cutover-<time>.log`,
+  `.cutover.log`, `.migration_state_<db>`, `.migration_databases_baseline`). Do not update during a cutover.
+
+### Container mode (dmkif, PR #21)
+
+Reviewed and tested on a two-node Pacemaker lab (openSUSE Tumbleweed, SELinux enforcing, Podman, PostgreSQL 18
+image, host user UID 477, image user UID 999).
+
+#### Fixed
 - **Container mode did not work since 1.6.7.** Since `run_as_pguser` moved to `setpriv` (1.6.7), the agent
   started PostgreSQL on the host with the host's binaries, while the monitor looked for the PID in the
   container's PID namespace: the monitor reported "not running" for a running primary. The container wrappers
@@ -39,7 +74,7 @@ SELinux enforcing, Podman, PostgreSQL 18 image, host user UID 477, image user UI
 - `pgsql_start` refuses to start when a postmaster already runs on PGDATA outside of what the current
   `container_mode` checks (e.g. `container_mode` changed while PostgreSQL ran): two postmasters on one PGDATA.
 
-### Changed
+#### Changed
 - Container mode is **Podman only** (`--passwd-entry`, `--image-volume`); the Docker fallback is removed.
 - Commands enter the container with `nsenter` (namespaces and cgroup of the container, as the PostgreSQL user,
   clean environment with `LC_MESSAGES=C`) instead of `podman exec`: about 20 ms instead of 0.3-0.5 s per command.
@@ -52,12 +87,12 @@ SELinux enforcing, Podman, PostgreSQL 18 image, host user UID 477, image user UI
   `REPLICATION_PASSWORD`, `NODE1_IP`, `NODE2_IP`, `PG_IMAGE` from the environment as the QUICKSTART shows (they
   were ignored), no `pgcontainer` user (`useradd` with a taken UID aborted the script), no file in `/tmp`.
 
-### Documentation
+#### Documentation
 - QUICKSTART 2.6.2 rewritten (how it works, requirements, pull in advance, extensions in the image,
   `restorecon -RF` after 1.6.5-1.8.5 container mode on SELinux, change `container_mode` only while stopped);
   parameter table, Appendix A and the multi-instance UID mapping updated. PGTWIN_CONCEPTS 2.2.7 updated.
 
-### Tests
+#### Tests
 - `test/test-container-lib.sh` (17 checks, stubbed Podman): bare-metal sourcing defines no wrappers, version
   from `pg_bindir`, create arguments, spec label, `nsenter` call, retry after a stopped container.
   Against the 1.8.6 library the bare-metal checks fail.
