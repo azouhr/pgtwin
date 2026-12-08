@@ -204,6 +204,11 @@ pgtwin_append() {
     }
 }
 
+# pgtwin_read <file>: content of a file, never through a link
+pgtwin_read() {
+    dd if="$1" iflag=nofollow,nonblock status=none 2>/dev/null
+}
+
 pgtwin_chown_pguser() {
     chown -h "${OCF_RESKEY_pguser}:$(id -gn "${OCF_RESKEY_pguser}" 2>/dev/null)" "$@"
 }
@@ -238,11 +243,15 @@ pgtwin_prepare_pgdata() {
     pgtwin_chown_pguser "${PGDATA}" && pgtwin_pguser_chmod "$mode" "${PGDATA}"
 }
 
-# pgtwin_newest_backup: newest ${PGDATA}.backup.* directory (no links)
+# pgtwin_newest_backup: newest backup made by pgtwin: a directory (no link)
+# ${PGDATA}.backup.<digits> of the PostgreSQL user with a PG_VERSION
 pgtwin_newest_backup() {
     local b newest=""
     for b in "${PGDATA}.backup."*; do
         [ -d "$b" ] && [ ! -L "$b" ] || continue
+        case "${b##*.backup.}" in ""|*[!0-9]*) continue ;; esac
+        [ "$(stat -c %U "$b" 2>/dev/null)" = "${OCF_RESKEY_pguser}" ] || continue
+        [ -f "$b/PG_VERSION" ] && [ ! -L "$b/PG_VERSION" ] || continue
         if [ -z "$newest" ] || [ "$b" -nt "$newest" ]; then
             newest="$b"
         fi
@@ -1017,7 +1026,7 @@ promotion_alone_blocked() {
         mark="$(dirname "${PGDATA}")/.pgtwin_alone_logged"
         if [ -z "$(find "$mark" -mmin -5 2>/dev/null)" ]; then
             ocf_log warn "This node is alone (peer not a cluster member) and was not primary/async when it went down: not a promotion candidate, the peer may have newer data. It becomes one when the peer joins (data-state comparison) or by the operator: crm_attribute -N ${me} -n $(alone_override_attr) -l reboot -v true"
-            touch "$mark" 2>/dev/null
+            pgtwin_write "$mark" < /dev/null
         fi
     fi
     return 0
@@ -2526,7 +2535,7 @@ set_promotion_eligibility() {
         local umark="$(dirname "${PGDATA}")/.pgtwin_unsynced_logged"
         if [ -z "$(find "$umark" -mmin -5 2>/dev/null)" ]; then
             ocf_log warn "This node is recorded as not in sync ($(unsynced_attr) since $(node_unsynced_since "$node_name")): not a promotion candidate until it is a synchronous standby again"
-            touch "$umark" 2>/dev/null
+            pgtwin_write "$umark" < /dev/null
         fi
         mode="ineligible"
     fi
@@ -2707,7 +2716,7 @@ pgsql_monitor() {
         pair_problem=$(pair_config_problem)
         if [ -n "$pair_problem" ] && [ -z "$(find "$pair_mark" -mmin -5 2>/dev/null)" ]; then
             ocf_log err "Cannot determine the peer of this node: ${pair_problem}"
-            touch "$pair_mark" 2>/dev/null
+            pgtwin_write "$pair_mark" < /dev/null
         fi
     fi
     if [ -f "${state_dir}/.pgtwin_basebackup_in_progress" ]; then
@@ -4623,7 +4632,7 @@ pgsql_demote() {
     if [ "${OCF_RESKEY_rep_mode}" = "sync" ] && [ "$peer_streaming" = "false" ] && \
        [ -z "$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc 'SHOW synchronous_standby_names'" 2>/dev/null)" ] && \
        [ -n "$peer_name" ] && [ -n "$(node_unsynced_since "$peer_name")" ]; then
-        date +%s > "$(alone_ok_file)" 2>/dev/null
+        date +%s | pgtwin_write "$(alone_ok_file)"
         ocf_log info "Demoted as primary/async (${peer_name} recorded as not in sync): this node may be promoted alone after a restart"
     else
         rm -f "$(alone_ok_file)" 2>/dev/null
@@ -5355,14 +5364,20 @@ check_basebackup_progress() {
     local rc_file="${state_dir}/.pgtwin_basebackup_rc"
     local log_file="${state_dir}/.pgtwin_basebackup.log"
 
-    if [ ! -f "${pid_file}" ]; then
+    if [ ! -f "${pid_file}" ] || [ -L "${pid_file}" ]; then
         return 0  # No basebackup in progress
     fi
 
-    # Read PID and start time
-    local bg_pid=$(grep "^pid=" "${pid_file}" | cut -d= -f2)
-    local started=$(grep "^started=" "${pid_file}" | cut -d= -f2)
-    local timeout=$(grep "^timeout=" "${pid_file}" | cut -d= -f2)
+    # Read PID and start time (never through a link: the files belong to
+    # the PostgreSQL user, and their content decides about kill and restore)
+    local pid_content
+    pid_content=$(pgtwin_read "${pid_file}")
+    local bg_pid=$(echo "$pid_content" | grep "^pid=" | cut -d= -f2)
+    local started=$(echo "$pid_content" | grep "^started=" | cut -d= -f2)
+    local timeout=$(echo "$pid_content" | grep "^timeout=" | cut -d= -f2)
+    case "$bg_pid" in *[!0-9]*) bg_pid="" ;; esac
+    case "$started" in ""|*[!0-9]*) started=$(date +%s) ;; esac
+    case "$timeout" in ""|*[!0-9]*) timeout=${OCF_RESKEY_basebackup_timeout} ;; esac
     local elapsed=$(($(date +%s) - started))
 
     # Check if process is still running
@@ -5410,12 +5425,13 @@ check_basebackup_progress() {
     fi
 
     # Process completed, check result
-    if [ -f "${rc_file}" ]; then
-        local bb_rc=$(cat "${rc_file}")
+    if [ -f "${rc_file}" ] && [ ! -L "${rc_file}" ]; then
+        local bb_rc=$(pgtwin_read "${rc_file}" | tr -d '[:space:]')
+        case "$bb_rc" in ""|*[!0-9]*) bb_rc=1 ;; esac
 
         # CRITICAL: Read values from pid_file BEFORE deleting it
-        local primary_host=$(grep "^primary=" "${pid_file}" | cut -d= -f2)
-        local rep_user=$(grep "^user=" "${pid_file}" | cut -d= -f2)
+        local primary_host=$(echo "$pid_content" | grep "^primary=" | cut -d= -f2)
+        local rep_user=$(echo "$pid_content" | grep "^user=" | cut -d= -f2)
 
         # Now safe to delete
         rm -f "${pid_file}" "${rc_file}"
@@ -5689,7 +5705,13 @@ pgsql_validate() {
 case "$__OCF_ACTION" in
 meta-data|usage|help) ;;
 *)  pgtwin_tmpdir_init || ocf_log warn "Cannot create a private temp directory; running without temp files"
-    trap 'pgtwin_tmpdir_cleanup' EXIT ;;
+    trap 'pgtwin_tmpdir_cleanup' EXIT
+    # The agent's state files never are links: remove any, so that no write
+    # and no read of the agent follows one (see pgtwin_clear_path)
+    find "$(dirname "${PGDATA}")" -mindepth 1 -maxdepth 1 -name '.pgtwin_*' -type l 2>/dev/null | \
+        while IFS= read -r statelink; do
+            pgtwin_clear_path "$statelink"
+        done ;;
 esac
 
 case "$__OCF_ACTION" in
