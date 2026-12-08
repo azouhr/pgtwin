@@ -61,11 +61,14 @@ run_as_pguser() {
         return $?
     fi
     local pguser="${OCF_RESKEY_pguser:-postgres}"
-    local pguid=$(id -u "$pguser" 2>/dev/null) || {
+    # UID/GID looked up once per agent run (pgtwin_run_cache); two id processes
+    # per command added up to seconds per action on small nodes
+    local pguid="${PGTWIN_PGUID:-}" pggid="${PGTWIN_PGGID:-}"
+    [ -n "$pguid" ] || pguid=$(id -u "$pguser" 2>/dev/null) || {
         ocf_log err "Cannot determine UID for user: $pguser"
         return 1
     }
-    local pggid=$(id -g "$pguser" 2>/dev/null) || {
+    [ -n "$pggid" ] || pggid=$(id -g "$pguser" 2>/dev/null) || {
         ocf_log err "Cannot determine GID for user: $pguser"
         return 1
     }
@@ -953,6 +956,119 @@ clear_peer_unsynced_after_clean_stop() {
     return 0
 }
 
+# Planned switchover: handover record.
+# After a clean stop the demoted primary records "<timeline>:<shutdown checkpoint
+# LSN>" as a transient node attribute. Its shutdown checkpoint is the last WAL it
+# ever wrote as primary, so a standby that has received WAL past it on the same
+# timeline holds every commit the old primary acknowledged and can be promoted at
+# once, without discovery or queries to other nodes (pgsql_promote).
+# The record is removed when its node starts as primary or is promoted again:
+# while it exists, its node wrote nothing after it.
+# A private attrd attribute (attrd_updater -p, as PAF does): attrd has the value
+# on all nodes at once and never writes it to the CIB. Every CIB change during a
+# transition aborts it, and the new transition repeats notifications and waits
+# for running monitors (seconds per abort; a dampened attribute was still
+# written at once when created during the demote).
+handover_attr() { echo "pgtwin-handover-lsn-${OCF_RESOURCE_INSTANCE%%:*}"; }
+
+# Print the handover record of a node (empty if none)
+handover_get() {
+    attrd_updater -Q -n "$(handover_attr)" -N "$1" 2>/dev/null | sed -n 's/.* value="\([^"]*\)".*/\1/p' | head -1
+}
+
+# Remove the handover record of this node, if it has one. Returns 1 if a record
+# may still exist (attrd did not answer or kept it).
+handover_clear_own() {
+    local me out i
+    command -v attrd_updater >/dev/null 2>&1 || return 0
+    me=$(get_cluster_node_name)
+    if ! out=$(attrd_updater -Q -n "$(handover_attr)" -N "$me" 2>&1); then
+        echo "$out" | grep -q 'does not exist' && return 0
+        ocf_log warn "handover: cannot query attrd for the handover record of this node: ${out}"
+        return 1
+    fi
+    [ -n "$(echo "$out" | sed -n 's/.* value="\([^"]*\)".*/\1/p' | head -1)" ] || return 0
+    attrd_updater -p -n "$(handover_attr)" -D >/dev/null 2>&1
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        [ -z "$(handover_get "$me")" ] && return 0
+        sleep 0.1
+    done
+    ocf_log err "handover: the handover record of this node could not be removed ($(handover_attr))"
+    return 1
+}
+
+# Age limit of a handover record in seconds: a planned switchover promotes the
+# peer seconds after the demote. An older record is not used (second guard,
+# after handover_clear_own, against a record its node failed to remove).
+HANDOVER_MAX_AGE=120
+
+handover_publish() {
+    local cd tli ckpt me value i
+    command -v attrd_updater >/dev/null 2>&1 || return 1
+    cd=$(run_as_pguser pg_controldata "${PGDATA}" 2>/dev/null)
+    if ! echo "$cd" | grep -qE '^Database cluster state: +shut down$'; then
+        ocf_log info "handover: PostgreSQL did not shut down cleanly, no handover record (the peer uses the full promotion checks)"
+        return 1
+    fi
+    ckpt=$(echo "$cd" | sed -n 's/^Latest checkpoint location: *//p')
+    tli=$(echo "$cd" | sed -n "s/^Latest checkpoint's TimeLineID: *//p")
+    case "$ckpt" in [0-9A-Fa-f]*/[0-9A-Fa-f]*) ;; *) return 1 ;; esac
+    case "$tli" in ""|*[!0-9]*) return 1 ;; esac
+    me=$(get_cluster_node_name)
+    value="${tli}:${ckpt}:$(date +%s)"
+    attrd_updater -p -n "$(handover_attr)" -U "$value" >/dev/null 2>&1
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if [ "$(handover_get "$me")" = "$value" ]; then
+            ocf_log info "handover: recorded clean shutdown at timeline ${tli}, checkpoint ${ckpt} ($(handover_attr))"
+            return 0
+        fi
+        sleep 0.1
+    done
+    ocf_log warn "handover: could not record the shutdown checkpoint in attrd (the peer uses the full promotion checks)"
+    return 1
+}
+
+# True if the peer left a handover record and this standby has received WAL past
+# its shutdown checkpoint on the same timeline (the effective timeline, see
+# query_data_state). Purely local: no connection to another node.
+handover_complete() {
+    local peer rec tli ckpt at age state l_tli ok
+    command -v attrd_updater >/dev/null 2>&1 || return 1
+    peer=$(pgtwin_peer)
+    [ -n "$peer" ] || return 1
+    rec=$(handover_get "$peer")
+    [ -n "$rec" ] || return 1
+    # timeline:checkpoint:time of the shutdown
+    tli=${rec%%:*}; rec=${rec#*:}; ckpt=${rec%%:*}; at=${rec#*:}
+    case "$tli" in ""|*[!0-9]*) return 1 ;; esac
+    case "$ckpt" in [0-9A-Fa-f]*/[0-9A-Fa-f]*) ;; *) return 1 ;; esac
+    case "$at" in ""|*[!0-9]*) return 1 ;; esac
+    age=$(( $(date +%s) - at ))
+    # a few seconds in the future: clock difference between the nodes
+    if [ "$age" -gt "$HANDOVER_MAX_AGE" ] || [ "$age" -lt -30 ]; then
+        ocf_log info "handover: the record of ${peer} is ${age} s old: full promotion checks"
+        return 1
+    fi
+    state=$(query_data_state "") || return 1
+    l_tli=${state%% *}
+    if [ "$l_tli" != "$tli" ]; then
+        ocf_log info "handover: ${peer} shut down on timeline ${tli}, this node is on timeline ${l_tli}: full promotion checks"
+        return 1
+    fi
+    ok=$(run_as_pguser ${PSQL} -p ${OCF_RESKEY_pgport} -Atc "SELECT pg_is_in_recovery() AND pg_wal_lsn_diff(coalesce(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '${ckpt}') > 0" 2>/dev/null)
+    if [ "$ok" != "t" ]; then
+        ocf_log info "handover: this node has not received WAL past the shutdown checkpoint ${ckpt} of ${peer}: full promotion checks"
+        return 1
+    fi
+    ocf_log info "handover: ${peer} shut down cleanly (timeline ${tli}, checkpoint ${ckpt}) and this node has received past it: promoting without further checks"
+    return 0
+}
+
+# Pre-demote notification: is this node stopped in the same transition (node
+# standby, resource stop)? Then the demote does not start the standby, which the
+# stop would end right away.
+stop_after_demote_file() { echo "$(dirname "${PGDATA}")/.pgtwin_stop_after_demote"; }
+
 # Rebuild requested by the standby monitor before it failed the instance
 rebuild_request_file() { echo "$(dirname "${PGDATA}")/.pgtwin_rebuild_requested"; }
 
@@ -1138,8 +1254,20 @@ short_node_name() { echo "${1%%.*}"; }
 
 # All node names of the Pacemaker cluster, as Pacemaker spells them, any state
 pacemaker_node_names() {
+    # Demote and promote fill PGTWIN_NODE_NAMES once per run (see
+    # cache_node_names): the configured nodes do not change within one action.
+    if [ -n "${PGTWIN_NODE_NAMES:-}" ]; then
+        printf '%s\n' $PGTWIN_NODE_NAMES
+        return 0
+    fi
     crm_mon --as-xml 2>/dev/null | xmllint --xpath "//nodes/node/@name" - 2>/dev/null | \
         sed 's/ *name="\([^"]*\)"/\1\n/g' | grep -v '^$'
+}
+
+# Cache the configured node names for the rest of this agent run. Called at
+# the start of demote and promote, which otherwise run crm_mon several times.
+cache_node_names() {
+    PGTWIN_NODE_NAMES=$(pacemaker_node_names | tr '\n' ' ')
 }
 
 # Print the nodes of this pair, one per line. Returns 1 if undetermined.
@@ -1611,7 +1739,21 @@ update_application_name_in_config() {
 get_cluster_node_name() {
     # Use crm_node to get the cluster node name (not hostname)
     # This is critical when cluster node names differ from system hostnames
+    # (looked up once per agent run, see pgtwin_run_cache)
+    if [ -n "${PGTWIN_NODE_NAME:-}" ]; then
+        echo "$PGTWIN_NODE_NAME"
+        return 0
+    fi
     crm_node -n 2>/dev/null || hostname -s
+}
+
+# Values that cannot change during one agent run, looked up once: most helpers
+# run in command substitutions, where a lazily filled cache would be lost
+pgtwin_run_cache() {
+    local pguser="${OCF_RESKEY_pguser:-postgres}"
+    PGTWIN_PGUID=$(id -u "$pguser" 2>/dev/null) || PGTWIN_PGUID=""
+    PGTWIN_PGGID=$(id -g "$pguser" 2>/dev/null) || PGTWIN_PGGID=""
+    PGTWIN_NODE_NAME=$(crm_node -n 2>/dev/null) || PGTWIN_NODE_NAME=""
 }
 
 # Parse .pgpass file to get replication credentials
@@ -3415,10 +3557,10 @@ snapshot_pg_logs() {
     {
         echo "@since $(date +%s)"
         logdir=$(get_pg_log_directory)
+        # one find instead of a stat per file: log directories with a thousand
+        # rotated files made this take seconds on small nodes, inside every start
         if [ -n "$logdir" ] && [ -d "$logdir" ]; then
-            for f in "$logdir"/*; do
-                [ -f "$f" ] && echo "$(stat -c %s "$f") $f"
-            done
+            find "$logdir" -mindepth 1 -maxdepth 1 -type f -printf '%s %p\n' 2>/dev/null
         fi
     } | pgtwin_write "$snap"
 }
@@ -3698,6 +3840,12 @@ pgsql_start() {
             local_timeline=$(local_effective_timeline)
         fi
 
+        if [ "${PGTWIN_DEMOTE_START:-false}" = "true" ]; then
+            # Demote of a switchover: the demote checked the timeline against
+            # the peer, and no primary runs anywhere until it returns
+            local_timeline=""
+        fi
+
         if [ -n "$local_timeline" ]; then
             ocf_log info "Local timeline: ${local_timeline}"
 
@@ -3801,7 +3949,7 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
 
         # The standby configuration names a replication slot; make sure the
         # primary has it, otherwise the walreceiver fails forever.
-        if [ -n "${OCF_RESKEY_slot_name}" ]; then
+        if [ -n "${OCF_RESKEY_slot_name}" ] && [ "${PGTWIN_DEMOTE_START:-false}" != "true" ]; then
             ensure_primary_replication_slot "$(discover_promoted_node)" "$(get_replication_user)"
         fi
 
@@ -3838,6 +3986,12 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
         fi
     else
         ocf_log info "Starting PostgreSQL as primary"
+        # Writes again: an earlier handover record of this node is void, and
+        # must be gone before the first write (the peer would trust it)
+        if ! handover_clear_own; then
+            ocf_log err "Not starting as primary: an old handover record of this node may still exist"
+            return $OCF_ERR_GENERIC
+        fi
 
         # Single-node startup (v1.6.14+, promotion_alone_blocked): handled
         # before this branch; a former primary that gets here alone ran
@@ -3917,12 +4071,17 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
             # (start path: may tighten, never relax - doc/DESIGN_STALL_SAFE_SYNC.md)
             update_application_name_in_config start
 
-            # Perform configuration check after successful start
-            check_postgresql_config
-            rc=$?
+            # Perform configuration check after successful start (not in the
+            # demote of a switchover: the same configuration was checked at the
+            # start of this instance, and the promotion of the peer waits)
+            if [ "${PGTWIN_DEMOTE_START:-false}" != "true" ]; then
+                check_postgresql_config
+                rc=$?
+            fi
 
             # Cold start: rank against the peer before the scheduler picks one
-            if [ -f "${PGDATA}/standby.signal" ] && [ -z "$(discover_promoted_node 2>/dev/null)" ]; then
+            if [ -f "${PGDATA}/standby.signal" ] && [ "${PGTWIN_DEMOTE_START:-false}" != "true" ] && \
+               [ -z "$(discover_promoted_node 2>/dev/null)" ]; then
                 cold_start_eligibility
             fi
 
@@ -4436,6 +4595,7 @@ check_promotion_safety() {
 
 pgsql_promote() {
     local rc
+    cache_node_names
 
     if pgsql_is_promoted; then
         ocf_log info "PostgreSQL is already promoted"
@@ -4472,9 +4632,18 @@ pgsql_promote() {
         return $OCF_ERR_GENERIC
     fi
 
-    # NEW v1.6.8: Check promotion safety before allowing promotion
-    check_promotion_safety
-    local safety_rc=$?
+    # Planned switchover: the peer shut down cleanly and this node has its
+    # shutdown checkpoint (handover_complete) - it holds every commit the peer
+    # acknowledged, nothing else to check. Otherwise the full checks.
+    local safety_rc=0 handover=false
+    if [ "${OCF_RESKEY_force_promotion:-false}" != "true" ] && handover_complete; then
+        safety_rc=0
+        handover=true
+    else
+        # NEW v1.6.8: Check promotion safety before allowing promotion
+        check_promotion_safety
+        safety_rc=$?
+    fi
 
     if [ $safety_rc -eq 1 ]; then
         ocf_log err "Promotion safety check failed - node is not ready for promotion"
@@ -4514,11 +4683,22 @@ pgsql_promote() {
 
             # Primary now: its state is synchronous_standby_names again
             rm -f "$(alone_ok_file)" 2>/dev/null
+            # Writes again: a handover record of this node is void (the peer's
+            # record stays valid: the peer wrote nothing after it)
+            handover_clear_own
             crm_attribute -N "$(get_cluster_node_name)" -n "$(alone_override_attr)" -l reboot -D >/dev/null 2>&1
 
             # Relative promotion score: this node now wins against a stale
-            # primary that shows up after a stall or partition
-            set_promotion_eligibility "promoted"
+            # primary that shows up after a stall or partition. Not after a
+            # handover: the peer stopped cleanly with no data newer than this
+            # node, so there is no stale primary to win against, and the score
+            # change (a CIB write) would abort the transition right before the
+            # VIP starts.
+            if [ "$handover" = "true" ]; then
+                ocf_log info "Promotion after a clean handover: promotion score unchanged"
+            else
+                set_promotion_eligibility "promoted"
+            fi
 
             # v1.7.0: Update application_name and synchronous_standby_names using ALTER SYSTEM
             update_application_name_in_config promote
@@ -4599,6 +4779,7 @@ check_timeline_divergence() {
 
 pgsql_demote() {
     local rc
+    cache_node_names
     # A node that is no longer primary carries no promotion bonus
     set_promotion_eligibility "eligible"
     local primary_host=""
@@ -4638,10 +4819,26 @@ pgsql_demote() {
         rm -f "$(alone_ok_file)" 2>/dev/null
     fi
 
+    # This node is primary until the stop below: an earlier handover record of
+    # it is void
+    handover_clear_own
+
+    # Planned switchover in a pair: the only node this standby can follow is the
+    # peer. While this node still runs as primary, a discovery can only find this
+    # node itself or nothing (the peer is promoted after this demote), and its
+    # connect timeouts cost seconds while the VIP is down. Only used when the peer
+    # is a cluster member; otherwise the discovery and alone handling below apply.
+    if [ -n "$peer_name" ] && [ -n "$(pgtwin_peer_member)" ]; then
+        primary_host=$(resolve_cluster_node_to_hostname "$peer_name")
+        [ -n "$primary_host" ] && ocf_log info "Demote: the standby will follow the peer ${primary_host} (no discovery)"
+    fi
+
     # Enhanced promoted node discovery (v1.6)
     # Try dynamic discovery first, then fall back to traditional methods
-    ocf_log info "Discovering current promoted node for replication setup"
-    primary_host=$(discover_promoted_node)
+    if [ -z "$primary_host" ]; then
+        ocf_log info "Discovering current promoted node for replication setup"
+        primary_host=$(discover_promoted_node)
+    fi
 
     # dmkif: discover_promoted_node() can return THIS node itself here.
     # pgsql_demote() is called while this node is still the (soon-to-be
@@ -4728,6 +4925,26 @@ pgsql_demote() {
         return $rc
     fi
     clear_peer_unsynced_after_clean_stop "$peer_streaming"
+    # Handover record only if the peer streamed from this node right before the
+    # stop (switchover). A stale primary demoted after a partition leaves none.
+    [ "$peer_streaming" = "true" ] && handover_publish
+
+    # Stopped in the same transition (pre-demote notification): write the
+    # standby configuration for the next start, but do not start a standby that
+    # the stop ends right away
+    local stop_file
+    stop_file=$(stop_after_demote_file)
+    if [ -f "$stop_file" ] && [ ! -L "$stop_file" ] && [ $(( $(date +%s) - $(stat -c %Y "$stop_file" 2>/dev/null || echo 0) )) -lt 300 ]; then
+        rm -f "$stop_file"
+        run_as_pguser touch "${PGDATA}/standby.signal"
+        run_as_pguser sh -c "cat > ${PGDATA}/postgresql.auto.conf" <<EOF
+primary_conninfo = 'host=${primary_host} port=${OCF_RESKEY_pgport} user=${rep_user} application_name=${app_name} sslmode=prefer passfile=${OCF_RESKEY_pgpassfile}${REMOTE_CONNINFO}'
+primary_slot_name = '${OCF_RESKEY_slot_name}'
+EOF
+        ocf_log info "PostgreSQL demoted (stopped, standby configuration written): this node is stopped in the same transition"
+        return $OCF_SUCCESS
+    fi
+    rm -f "$stop_file" 2>/dev/null
 
     # v1.7.0: Check for timeline divergence before attempting to start as standby
     ocf_log info "Checking for timeline divergence before demotion"
@@ -4759,9 +4976,12 @@ primary_conninfo = 'host=${primary_host} port=${OCF_RESKEY_pgport} user=${rep_us
 primary_slot_name = '${OCF_RESKEY_slot_name}'
 EOF
 
-    # Start as standby
+    # Start as standby. The timeline check above already ran and the peer is
+    # promoted only after this demote: the start skips its discovery steps.
+    PGTWIN_DEMOTE_START=true
     pgsql_start
     rc=$?
+    PGTWIN_DEMOTE_START=false
 
     if [ $rc -ne 0 ]; then
         ocf_log err "Failed to start PostgreSQL as standby after demotion"
@@ -5534,8 +5754,22 @@ pgsql_notify() {
             ocf_log info "Post-promote notification received"
             ;;
         pre-demote)
-            # Before demotion, prepare for standby role
-            ocf_log info "Pre-demote notification received"
+            # Before demotion, prepare for standby role. Remember whether this
+            # node is also stopped in this transition (pgsql_demote).
+            local me n stop_here=false
+            me=$(get_cluster_node_name)
+            for n in ${OCF_RESKEY_CRM_meta_notify_stop_uname}; do
+                [ "$n" = "$me" ] && stop_here=true
+            done
+            for n in ${OCF_RESKEY_CRM_meta_notify_demote_uname}; do
+                [ "$n" = "$me" ] || continue
+                if [ "$stop_here" = "true" ]; then
+                    date +%s | pgtwin_write "$(stop_after_demote_file)"
+                else
+                    rm -f "$(stop_after_demote_file)" 2>/dev/null
+                fi
+            done
+            ocf_log info "Pre-demote notification received (demote: ${OCF_RESKEY_CRM_meta_notify_demote_uname:-none}, stop: ${OCF_RESKEY_CRM_meta_notify_stop_uname:-none})"
             ;;
         post-start)
             # After an unpromoted resource (standby) starts, enable sync replication
@@ -5704,7 +5938,8 @@ pgsql_validate() {
 # for meta-data, which may run without root
 case "$__OCF_ACTION" in
 meta-data|usage|help) ;;
-*)  pgtwin_tmpdir_init || ocf_log warn "Cannot create a private temp directory; running without temp files"
+*)  pgtwin_run_cache
+    pgtwin_tmpdir_init || ocf_log warn "Cannot create a private temp directory; running without temp files"
     trap 'pgtwin_tmpdir_cleanup' EXIT
     # The agent's state files never are links: remove any, so that no write
     # and no read of the agent follows one (see pgtwin_clear_path)
