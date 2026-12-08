@@ -152,6 +152,104 @@ pgtwin_tmpdir_cleanup() {
     [ -n "${PGTWIN_TMPDIR}" ] && [ -d "${PGTWIN_TMPDIR}" ] && rm -rf "${PGTWIN_TMPDIR}"
 }
 
+# Files in directories of the PostgreSQL user
+#
+# PGDATA, its parent (the agent's state files) and the PostgreSQL user's home
+# belong to that user, who can replace any file there with a symbolic link
+# (or a FIFO) between two runs. Root following it would write, truncate or
+# chown the link's target (/etc/shadow, /etc/sudoers.d, ...). The kernel's
+# protected_symlinks only covers sticky world-writable directories like /tmp.
+# Rules for root in these directories:
+# - write files with pgtwin_write / pgtwin_append: a link or other non-regular
+#   file at the path is moved out of the way first (logged), and the write
+#   opens with O_NOFOLLOW|O_NONBLOCK (dd), so a link planted in between makes
+#   it fail instead of following it
+# - change ownership with pgtwin_chown_pguser (chown -h: a link itself, never
+#   its target)
+# - change modes as the PostgreSQL user (pgtwin_pguser_chmod), which can only
+#   change its own files
+# - rename with mv -T, never into a directory the path may point to
+# - never act on a file's content in a way the PostgreSQL user could not
+#   (a PID read from there is checked before kill)
+pgtwin_clear_path() {
+    local f="$1"
+    if [ -L "$f" ]; then
+        ocf_log warn "Removed symbolic link ${f} -> $(readlink "$f" 2>/dev/null): pgtwin does not write through links in directories of ${OCF_RESKEY_pguser}"
+        rm -f "$f"
+    elif [ -d "$f" ]; then
+        ocf_log err "${f} is a directory, expected a file"
+        return 1
+    elif [ -e "$f" ] && [ ! -f "$f" ]; then
+        ocf_log warn "Removed ${f}: not a regular file"
+        rm -f "$f"
+    fi
+    return 0
+}
+
+# pgtwin_write <file>: stdin to file (replaces the content)
+pgtwin_write() {
+    pgtwin_clear_path "$1" || return 1
+    dd of="$1" oflag=nofollow,nonblock status=none 2>/dev/null || {
+        ocf_log err "Cannot write ${1} (not writable, or replaced by a link during the write)"
+        return 1
+    }
+}
+
+# pgtwin_append <file>: stdin appended to file
+pgtwin_append() {
+    pgtwin_clear_path "$1" || return 1
+    dd of="$1" oflag=nofollow,nonblock,append conv=notrunc status=none 2>/dev/null || {
+        ocf_log err "Cannot append to ${1} (not writable, or replaced by a link during the write)"
+        return 1
+    }
+}
+
+pgtwin_chown_pguser() {
+    chown -h "${OCF_RESKEY_pguser}:$(id -gn "${OCF_RESKEY_pguser}" 2>/dev/null)" "$@"
+}
+
+# pgtwin_pguser_chmod <mode> <path>: chmod on the host as the PostgreSQL user
+pgtwin_pguser_chmod() {
+    setpriv --reuid="$(id -u "${OCF_RESKEY_pguser}")" --regid="$(id -g "${OCF_RESKEY_pguser}")" \
+        --clear-groups chmod "$@"
+}
+
+# pgtwin_prepare_pgdata <mode>: create PGDATA if needed, owned by the
+# PostgreSQL user with <mode>. A PGDATA that is a symbolic link (an admin's
+# link to another disk) is used as it is, but only if its target already
+# belongs to the PostgreSQL user: ownership is never changed through a link.
+pgtwin_prepare_pgdata() {
+    local mode="$1" owner
+    if [ -L "${PGDATA}" ]; then
+        owner=$(stat -L -c %U "${PGDATA}" 2>/dev/null)
+        if [ "$owner" != "${OCF_RESKEY_pguser}" ]; then
+            ocf_log err "${PGDATA} is a symbolic link to $(readlink -f "${PGDATA}" 2>/dev/null) (owner: ${owner:-none}); pgtwin does not change ownership through a link: chown ${OCF_RESKEY_pguser}: <target> as root"
+            return 1
+        fi
+        pgtwin_pguser_chmod "$mode" "${PGDATA}"
+        return $?
+    fi
+    if [ ! -d "${PGDATA}" ]; then
+        mkdir -p "${PGDATA}" || {
+            ocf_log err "Failed to create PGDATA directory: ${PGDATA}"
+            return 1
+        }
+    fi
+    pgtwin_chown_pguser "${PGDATA}" && pgtwin_pguser_chmod "$mode" "${PGDATA}"
+}
+
+# pgtwin_newest_backup: newest ${PGDATA}.backup.* directory (no links)
+pgtwin_newest_backup() {
+    local b newest=""
+    for b in "${PGDATA}.backup."*; do
+        [ -d "$b" ] && [ ! -L "$b" ] || continue
+        if [ -z "$newest" ] || [ "$b" -nt "$newest" ]; then
+            newest="$b"
+        fi
+    done
+    [ -n "$newest" ] && printf '%s\n' "$newest"
+}
+
 # OCF return codes for promoted/master state
 : ${OCF_RUNNING_PROMOTED:=8}
 : ${OCF_RUNNING_MASTER:=8}
@@ -795,7 +893,7 @@ clear_peer_unsynced_if_synced() {
     if [ ! -s "$target_file" ]; then
         res=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT pg_current_wal_lsn() FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum') LIMIT 1\"" 2>/dev/null)
         case "$res" in
-            */*) echo "$res" > "$target_file" ;;
+            */*) echo "$res" | pgtwin_write "$target_file" ;;
             *) return 0 ;;
         esac
     fi
@@ -1182,7 +1280,7 @@ peer_gone_long_enough() {
     else
         first=$now count=1
     fi
-    echo "$first $now $count" > "$mark"
+    echo "$first $now $count" | pgtwin_write "$mark"
     [ $count -ge 2 ] && [ $(( now - first )) -ge $PEER_GONE_WINDOW ]
 }
 
@@ -1735,12 +1833,19 @@ ensure_pgpass() {
     # pgpassfile points to non-standard location - copy to standard location
     if [ -f "${OCF_RESKEY_pgpassfile}" ]; then
         ocf_log info "Copying .pgpass from ${OCF_RESKEY_pgpassfile} to $standard_pgpass"
-        cp "${OCF_RESKEY_pgpassfile}" "$standard_pgpass"
+        # Never through links planted by the PostgreSQL user: not as the
+        # destination, and not as the source if it lies in a directory of that
+        # user (root would copy any file into a readable .pgpass)
+        local pgpass_content iflag=""
+        [ "$(stat -c %U "$(dirname "${OCF_RESKEY_pgpassfile}")" 2>/dev/null)" = "${OCF_RESKEY_pguser}" ] && iflag="iflag=nofollow"
+        pgpass_content=$(dd if="${OCF_RESKEY_pgpassfile}" ${iflag} status=none 2>/dev/null) || {
+            ocf_log err "Cannot read ${OCF_RESKEY_pgpassfile} (a symbolic link in a directory of ${OCF_RESKEY_pguser} is not followed)"
+            return 1
+        }
+        printf '%s\n' "$pgpass_content" | ( umask 077; pgtwin_write "$standard_pgpass" ) || return 1
 
-        pguser_group=$(id -gn ${OCF_RESKEY_pguser})
-
-        chown ${OCF_RESKEY_pguser}:${pguser_group} "$standard_pgpass"
-        chmod 600 "$standard_pgpass"
+        pgtwin_chown_pguser "$standard_pgpass"
+        pgtwin_pguser_chmod 600 "$standard_pgpass"
 
         if [ $? -eq 0 ]; then
             ocf_log info ".pgpass successfully copied to standard location"
@@ -2711,7 +2816,7 @@ pgsql_monitor() {
                     local mark="$(dirname "${PGDATA}")/.pgtwin_sync_kept"
                     if [ -z "$(find "$mark" -mmin -1 2>/dev/null)" ]; then
                         ocf_log warn "Monitor: no standby streaming, keeping synchronous_standby_names='${current_sync}' until Pacemaker reports the standby stopped (doc/DESIGN_STALL_SAFE_SYNC.md)"
-                        touch "$mark"
+                        pgtwin_write "$mark" < /dev/null
                     fi
                     safe_sync="$current_sync"
                 fi
@@ -2866,7 +2971,7 @@ pgsql_monitor() {
                         rm -f "$wal_snap"
                     fi
                     if [ "$wal_missing" = "true" ]; then
-                        echo "WAL this standby needs has already been removed on the primary" > "$(rebuild_request_file)"
+                        echo "WAL this standby needs has already been removed on the primary" | pgtwin_write "$(rebuild_request_file)"
                         ocf_log warn "Standby cannot stream: WAL it needs has already been removed on the primary, the next start rebuilds it with pg_basebackup"
                     fi
                     ocf_exit_reason "Standby cannot stream from the primary on $(pgtwin_peer) for ${failure_count} monitor cycles"
@@ -3298,12 +3403,15 @@ standby_wal_missing_on_primary() {
 snapshot_pg_logs() {
     local snap="$1" logdir f
     # first line: start time for log_destination=syslog (read back from journald)
-    echo "@since $(date +%s)" > "$snap"
-    logdir=$(get_pg_log_directory)
-    [ -n "$logdir" ] && [ -d "$logdir" ] || return 0
-    for f in "$logdir"/*; do
-        [ -f "$f" ] && echo "$(stat -c %s "$f") $f" >> "$snap"
-    done
+    {
+        echo "@since $(date +%s)"
+        logdir=$(get_pg_log_directory)
+        if [ -n "$logdir" ] && [ -d "$logdir" ]; then
+            for f in "$logdir"/*; do
+                [ -f "$f" ] && echo "$(stat -c %s "$f") $f"
+            done
+        fi
+    } | pgtwin_write "$snap"
 }
 
 # Returns 0 if the server log lines written since snapshot_pg_logs() contain
@@ -3451,13 +3559,7 @@ pgsql_start() {
         ocf_log info "Auto-initializing standby from primary: ${primary_host} (user: ${rep_user})"
 
         # Create empty PGDATA with correct ownership if needed
-        if [ ! -d "${PGDATA}" ]; then
-            mkdir -p "${PGDATA}" || {
-                ocf_log err "Failed to create PGDATA directory: ${PGDATA}"
-                return $OCF_ERR_GENERIC
-            }
-            chmod 750 "${PGDATA}"
-        fi
+        pgtwin_prepare_pgdata 750 || return $OCF_ERR_GENERIC
 
         # CRITICAL: pg_basebackup requires PGDATA to be completely empty
         # Check for any leftover files and fail with clear error
@@ -3493,8 +3595,7 @@ pgsql_start() {
             return $OCF_ERR_GENERIC
         fi
 
-        chown ${OCF_RESKEY_pguser}:${OCF_RESKEY_pguser} "${PGDATA}"
-        chmod 700 "${PGDATA}"
+        pgtwin_prepare_pgdata 700 || return $OCF_ERR_GENERIC
 
         # Start asynchronous pg_basebackup (existing function)
         # This creates .pgtwin_basebackup_in_progress marker in state directory
@@ -3753,21 +3854,23 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
     local log_snapshot="${state_dir}/.pgtwin_start_logsnap"
     local start_log="${state_dir}/.pgtwin_start.log"
     snapshot_pg_logs "$log_snapshot"
-    : > "$start_log"
-    chown "${OCF_RESKEY_pguser}" "$start_log" 2>/dev/null
-    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t 60 start" >"${start_log}.pg_ctl" 2>&1
+    pgtwin_write "$start_log" < /dev/null
+    pgtwin_chown_pguser "$start_log" 2>/dev/null
+    local pg_ctl_out
+    pg_ctl_out=$(pgtwin_mktemp pg_ctl_start) || pg_ctl_out=/dev/null
+    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t 60 start" >"${pg_ctl_out}" 2>&1
     rc=$?
     if [ $rc -ne 0 ]; then
         # pg_ctl's own errors (before the server writes to the start log)
-        ocf_log err "pg_ctl start failed (rc=${rc}): $(grep -v '^waiting for server' "${start_log}.pg_ctl" | tail -n 3 | tr '\n' ' ')"
+        ocf_log err "pg_ctl start failed (rc=${rc}): $(grep -v '^waiting for server' "${pg_ctl_out}" | tail -n 3 | tr '\n' ' ')"
         # pgtwin 1.6.5-1.8.5 container mode mounted PGDATA with relabel=private:
         # under SELinux the host's PostgreSQL may no longer read it
-        if grep -q "Permission denied" "${start_log}.pg_ctl" 2>/dev/null && \
+        if grep -q "Permission denied" "${pg_ctl_out}" 2>/dev/null && \
            ls -dZ "${PGDATA}" 2>/dev/null | grep -q container_file_t; then
             ocf_log err "${PGDATA} carries the SELinux label container_file_t (container mode of pgtwin before 1.8.6 relabeled it): restorecon -RF $(dirname "${PGDATA}")"
         fi
     fi
-    rm -f "${start_log}.pg_ctl"
+    [ "${pg_ctl_out}" != /dev/null ] && rm -f "${pg_ctl_out}"
 
     if [ $rc -ne 0 ]; then
         # A standby whose required WAL no longer exists on the primary
@@ -4806,7 +4909,7 @@ EOF
             return 1
         fi
 
-        chmod 600 "${PGDATA}/postgresql.auto.conf"
+        pgtwin_pguser_chmod 600 "${PGDATA}/postgresql.auto.conf"
 
         ocf_log info "postgresql.auto.conf updated successfully"
     fi
@@ -4897,7 +5000,7 @@ recover_standby() {
                 "in production"|"shutting down")
                     for sig in standby.signal recovery.signal; do
                         if [ -f "${PGDATA}/${sig}" ]; then
-                            mv "${PGDATA}/${sig}" "${signal_dir}/.pgtwin_rewind_${sig}" && moved_signals="${moved_signals} ${sig}"
+                            mv -T "${PGDATA}/${sig}" "${signal_dir}/.pgtwin_rewind_${sig}" && moved_signals="${moved_signals} ${sig}"
                         fi
                     done
                     ;;
@@ -4921,7 +5024,7 @@ recover_standby() {
                     if [ -f "${PGDATA}/${sig}" ]; then
                         rm -f "${signal_dir}/.pgtwin_rewind_${sig}"
                     else
-                        mv "${signal_dir}/.pgtwin_rewind_${sig}" "${PGDATA}/${sig}"
+                        mv -T "${signal_dir}/.pgtwin_rewind_${sig}" "${PGDATA}/${sig}"
                     fi
                 fi
             done
@@ -4981,7 +5084,7 @@ recover_standby() {
         fi
 
         if [ -d "${PGDATA}" ]; then
-            mv "${PGDATA}" "${backup_dir}"
+            mv -T "${PGDATA}" "${backup_dir}"
             ocf_log info "Existing data PRESERVED in ${backup_dir}"
         fi
     else
@@ -5002,9 +5105,7 @@ recover_standby() {
     fi
 
     # Create fresh PGDATA directory
-    mkdir -p "${PGDATA}"
-    chown ${OCF_RESKEY_pguser}:${OCF_RESKEY_pguser} "${PGDATA}"
-    chmod 750 "${PGDATA}"
+    pgtwin_prepare_pgdata 750 || return 1
     ocf_log info "Created fresh PGDATA directory at ${PGDATA} with permissions 750"
 
     # Start asynchronous pg_basebackup
@@ -5057,11 +5158,8 @@ start_async_basebackup() {
     ocf_log info "Verifying PostgreSQL version compatibility between local and primary"
 
     # Get local PostgreSQL binary major version
-    local local_version_output="${state_dir}/.pgtwin_local_version.$$"
-    run_as_pguser "${PGCTL}" --version > "${local_version_output}" 2>&1
     local local_version_full
-    read local_version_full < "${local_version_output}" 2>/dev/null || local_version_full=""
-    rm -f "${local_version_output}"
+    local_version_full=$(run_as_pguser "${PGCTL}" --version 2>&1 | head -1)
 
     # Extract major version (e.g., "pg_ctl (PostgreSQL) 18.1" -> "18")
     local local_pg_major=$(echo "$local_version_full" | grep -oE '[0-9]+\.[0-9]+' | head -1 | cut -d. -f1)
@@ -5073,12 +5171,10 @@ start_async_basebackup() {
         ocf_log debug "Local PostgreSQL binary major version: ${local_pg_major}"
 
         # Get primary server version
-        local primary_version_output="${state_dir}/.pgtwin_primary_version.$$"
-        run_as_pguser env ${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc "SHOW server_version" > "${primary_version_output}" 2>&1
-        local primary_version_rc=$?
-        local primary_version_full
-        read primary_version_full < "${primary_version_output}" 2>/dev/null || primary_version_full=""
-        rm -f "${primary_version_output}"
+        local primary_version_full primary_version_rc
+        primary_version_full=$(run_as_pguser env ${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc "SHOW server_version" 2>&1)
+        primary_version_rc=$?
+        primary_version_full=$(echo "$primary_version_full" | head -1)
 
         if [ $primary_version_rc -ne 0 ]; then
             ocf_log warn "Could not query primary server version: ${primary_version_full}"
@@ -5124,20 +5220,18 @@ start_async_basebackup() {
     fi
 
     # Create progress marker with correct ownership
-    cat > "${pid_file}" <<EOF
+    pgtwin_write "${pid_file}" <<EOF || return 1
 started=$(date +%s)
 primary=${primary_host}
 user=${rep_user}
 timeout=${OCF_RESKEY_basebackup_timeout}
 pgdata=${PGDATA}
 EOF
-    local pidfile_group
-    pidfile_group=$(id -gn ${OCF_RESKEY_pguser})
-    chown ${OCF_RESKEY_pguser}:${pidfile_group} "${pid_file}"
+    pgtwin_chown_pguser "${pid_file}"
 
     # BUG FIX v1.6.17: Pre-create log file with correct ownership
     # Without this, shell redirection creates file as root
-    cat > "${log_file}" <<EOF
+    pgtwin_write "${log_file}" <<EOF || return 1
 ========================================
 pg_basebackup started: $(date '+%Y-%m-%d %H:%M:%S')
 Primary host: ${primary_host}
@@ -5146,12 +5240,24 @@ Target PGDATA: ${PGDATA}
 ========================================
 
 EOF
-    chown ${OCF_RESKEY_pguser}:${pidfile_group} "${log_file}"
+    pgtwin_chown_pguser "${log_file}"
 
     # BUG FIX v1.6.17: Pre-create rc_file with correct ownership
     # The background process will overwrite this with the actual return code
-    echo "" > "${rc_file}"
-    chown ${OCF_RESKEY_pguser}:${pidfile_group} "${rc_file}"
+    echo "" | pgtwin_write "${rc_file}" || return 1
+    pgtwin_chown_pguser "${rc_file}"
+
+    # The background shell appends to the log as root: open it here once and
+    # check that the descriptor is the file just written, not a link target
+    local log_id bb_log_fd
+    log_id=$(stat -c '%d:%i' "${log_file}" 2>/dev/null)
+    exec {bb_log_fd}>>"${log_file}" || return 1
+    if [ -L "${log_file}" ] || [ -z "$log_id" ] || \
+       [ "$(stat -L -c '%d:%i' "/proc/self/fd/${bb_log_fd}" 2>/dev/null)" != "$log_id" ]; then
+        exec {bb_log_fd}>&-
+        ocf_log err "${log_file} was replaced during the start of pg_basebackup, not starting it"
+        return 1
+    fi
 
     # Get current cluster node name for cleanup trigger
     local node_name=$(crm_node -n 2>/dev/null)
@@ -5204,7 +5310,7 @@ EOF
         # is (re)joining, not on every monitor cycle.
         ${as_pguser} env PGSSLMODE=prefer ${REMOTE_PGENV} ${PG_BASEBACKUP} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -D ${PGDATA} -X stream -P -R -c fast -S ${OCF_RESKEY_slot_name} --progress
         basebackup_rc=\$?
-        echo \${basebackup_rc} > '${rc_file}'
+        echo \${basebackup_rc} | dd of='${rc_file}' oflag=nofollow,nonblock status=none
 
         # NEW v1.6.8: Trigger automatic cleanup after basebackup completion
         # This eliminates the 5 minute failure-timeout wait for small databases
@@ -5225,10 +5331,11 @@ EOF
         else
             echo \"\$(date '+%Y-%m-%d %H:%M:%S') Resource cleanup failed (rc=\${cleanup_rc}), relying on failure-timeout\"
         fi
-    " >> "${log_file}" 2>&1 &
+    " >&${bb_log_fd} 2>&1 &
 
     local bg_pid=$!
-    echo "pid=${bg_pid}" >> "${pid_file}"
+    exec {bb_log_fd}>&-
+    echo "pid=${bg_pid}" | pgtwin_append "${pid_file}"
 
     ocf_log info "pg_basebackup started in background with PID ${bg_pid} (SIGHUP protected via nohup)"
     ocf_log info "Automatic cleanup will be triggered when basebackup completes (new in v1.6.8)"
@@ -5263,17 +5370,23 @@ check_basebackup_progress() {
         # Still running
         if [ "$elapsed" -gt "$timeout" ]; then
             ocf_log err "pg_basebackup timeout after ${elapsed}s (limit: ${timeout}s), killing process"
-            kill -9 "$bg_pid" 2>/dev/null
+            # The PID comes from a file of the PostgreSQL user: kill only the
+            # background shell of a pg_basebackup, never any other process
+            if tr '\0' ' ' < "/proc/${bg_pid}/cmdline" 2>/dev/null | grep -q 'pg_basebackup'; then
+                kill -9 "$bg_pid" 2>/dev/null
+            else
+                ocf_log warn "PID ${bg_pid} from ${pid_file} is not a pg_basebackup process, not killing it"
+            fi
             rm -f "${pid_file}" "${rc_file}"
 
             # Only try to restore if backup mode was enabled
             if [ "${OCF_RESKEY_backup_before_basebackup}" = "true" ]; then
                 # Look for timestamped backup to restore
-                local latest_backup=$(ls -1td "${PGDATA}.backup."* 2>/dev/null | head -1)
+                local latest_backup=$(pgtwin_newest_backup)
                 if [ -n "$latest_backup" ] && [ -d "$latest_backup" ]; then
                     ocf_log info "Restoring from backup: ${latest_backup}"
                     rm -rf "${PGDATA}"
-                    mv "$latest_backup" "${PGDATA}"
+                    mv -T "$latest_backup" "${PGDATA}"
                     ocf_log info "Data restored from backup after timeout"
                 else
                     ocf_log err "No backup found to restore after timeout"
@@ -5325,10 +5438,16 @@ check_basebackup_progress() {
             # Clean up backup directories if backup mode was enabled
             if [ "${OCF_RESKEY_backup_before_basebackup}" = "true" ]; then
                 # Optionally keep the most recent backup, remove older ones
-                local backup_count=$(ls -1d "${PGDATA}.backup."* 2>/dev/null | wc -l)
-                if [ "$backup_count" -gt 1 ]; then
-                    ocf_log info "Cleaning up old backup directories (keeping most recent)"
-                    ls -1td "${PGDATA}.backup."* | tail -n +2 | xargs rm -rf
+                # find hands each path to rm unchanged (never parse ls output: a
+                # name with blanks or newlines would turn into other paths);
+                # find does not follow links, rm -rf removes a link itself
+                local newest_backup
+                newest_backup=$(pgtwin_newest_backup)
+                if [ -n "$newest_backup" ]; then
+                    ocf_log info "Removing old backup directories (keeping ${newest_backup})"
+                    find "$(dirname "${PGDATA}")" -mindepth 1 -maxdepth 1 \
+                        -name "$(basename "${PGDATA}").backup.*" ! -path "${newest_backup}" \
+                        -exec rm -rf -- {} +
                 fi
             fi
 
@@ -5347,11 +5466,11 @@ check_basebackup_progress() {
             # Only try to restore if backup mode was enabled
             if [ "${OCF_RESKEY_backup_before_basebackup}" = "true" ]; then
                 # Look for most recent backup to restore
-                local latest_backup=$(ls -1td "${PGDATA}.backup."* 2>/dev/null | head -1)
+                local latest_backup=$(pgtwin_newest_backup)
                 if [ -n "$latest_backup" ] && [ -d "$latest_backup" ]; then
                     ocf_log info "Restoring from backup after basebackup failure: ${latest_backup}"
                     rm -rf "${PGDATA}"
-                    mv "$latest_backup" "${PGDATA}"
+                    mv -T "$latest_backup" "${PGDATA}"
                     ocf_log info "Data restored from backup"
                 else
                     ocf_log err "No backup found to restore after failure"
@@ -5471,8 +5590,7 @@ pgsql_validate() {
             return $OCF_ERR_INSTALLED
         }
         # Set ownership and permissions
-        chown ${OCF_RESKEY_pguser}:${OCF_RESKEY_pguser} "${PGDATA}" 2>/dev/null && \
-        chmod 750 "${PGDATA}" 2>/dev/null || {
+        pgtwin_prepare_pgdata 750 2>/dev/null || {
             ocf_log warn "Cannot set ownership/permissions on ${PGDATA} - may need manual intervention"
         }
     elif [ -z "$(ls -A ${PGDATA} 2>/dev/null)" ]; then

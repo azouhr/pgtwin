@@ -555,8 +555,8 @@ When enabled, the async cutover process will:
 - Provide maximum visibility into cutover execution
 - Help troubleshoot complex failure scenarios
 
-Debug output is written to /var/lib/pgsql/.cutover-YYYYMMDD-HHMMSS.log
-A symlink /var/lib/pgsql/.cutover.log points to the latest log file.
+Debug output is written to /var/lib/pgtwin-migrate/cutover-YYYYMMDD-HHMMSS.log
+A symlink /var/lib/pgtwin-migrate/cutover.log points to the latest log file.
 
 Historical cutover logs are retained for troubleshooting and audit purposes.
 
@@ -2563,7 +2563,9 @@ init_database_migration() {
     # Creates baseline database list and per-database state files
 
     local pghome=$(get_cluster_pghome "source")
-    local baseline_file="${pghome}/.migration_databases_baseline"
+    local baseline_file="${PGTWIN_MIGRATE_STATE_DIR}/migration_databases_baseline"
+
+    ensure_cutover_state_dir || return 1
 
     # Store baseline on first run
     if [ ! -f "$baseline_file" ]; then
@@ -2578,7 +2580,7 @@ init_database_migration() {
 
         # Create state files for each database
         for db in $DB_LIST; do
-            local state_file="${pghome}/.migration_state_${db}"
+            local state_file="${PGTWIN_MIGRATE_STATE_DIR}/migration_state_${db}"
             cat > "$state_file" <<EOF
 lag=unknown
 quiesced=false
@@ -2595,7 +2597,7 @@ validate_database_list_before_cutover() {
     # Returns 0 if valid, 1 if mismatch detected
 
     local pghome=$(get_cluster_pghome "source")
-    local baseline_file="${pghome}/.migration_databases_baseline"
+    local baseline_file="${PGTWIN_MIGRATE_STATE_DIR}/migration_databases_baseline"
 
     if [ ! -f "$baseline_file" ]; then
         ocf_log err "No baseline database list found - migration not initialized?"
@@ -2648,7 +2650,7 @@ validate_database_list_before_cutover() {
         ocf_log err ""
         ocf_log err "Option 2: Abort current migration and start fresh"
         ocf_log err "  1. Stop migration: crm resource stop $OCF_RESOURCE_INSTANCE"
-        ocf_log err "  2. Clean up state files: rm -f ${pghome}/.migration_*"
+        ocf_log err "  2. Clean up state files: rm -f ${PGTWIN_MIGRATE_STATE_DIR}/migration_*"
         ocf_log err "  3. Update database list to desired value"
         ocf_log err "  4. Start fresh migration: crm resource start $OCF_RESOURCE_INSTANCE"
         ocf_log err ""
@@ -2675,7 +2677,7 @@ update_database_state() {
     local reverse_prepared=$4
 
     local pghome=$(get_cluster_pghome "source")
-    local state_file="${pghome}/.migration_state_${database}"
+    local state_file="${PGTWIN_MIGRATE_STATE_DIR}/migration_state_${database}"
     local temp_file="${state_file}.tmp"
 
     cat > "$temp_file" <<EOF
@@ -2697,7 +2699,7 @@ get_database_state() {
     local field=$2
 
     local pghome=$(get_cluster_pghome "source")
-    local state_file="${pghome}/.migration_state_${database}"
+    local state_file="${PGTWIN_MIGRATE_STATE_DIR}/migration_state_${database}"
 
     if [ ! -f "$state_file" ]; then
         echo ""
@@ -3200,6 +3202,26 @@ EOSQL
     return 1
 }
 
+
+# Migration and cutover state files and cutover logs (2.1.2): in a
+# directory only root can write.
+# Before, they were in the PostgreSQL user's home, where that user could
+# rewrite the state file (sourced by the agent as root: code as root) or plant
+# symbolic links that root followed when writing and chowning the files.
+PGTWIN_MIGRATE_STATE_DIR="/var/lib/pgtwin-migrate"
+
+ensure_cutover_state_dir() {
+    local d="${PGTWIN_MIGRATE_STATE_DIR}"
+    if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
+        ocf_log err "${d} must be a directory owned by root"
+        return 1
+    fi
+    mkdir -p -m 0700 "$d" && chown root:root "$d" && chmod 0700 "$d" || {
+        ocf_log err "Cannot create ${d}"
+        return 1
+    }
+}
+
 start_async_cutover_v2() {
     # v2.0: Start cutover in background with direction awareness
     # Usage: start_async_cutover_v2 "current_production" "desired_production" "old_direction" "new_direction"
@@ -3210,10 +3232,10 @@ start_async_cutover_v2() {
     local new_direction="$4"
 
     local pghome=$(get_cluster_pghome "target")
-    local cutover_state_file="${pghome}/.cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
+    local cutover_state_file="${PGTWIN_MIGRATE_STATE_DIR}/cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
     local cutover_timestamp=$(date '+%Y%m%d-%H%M%S')
-    local cutover_log="${pghome}/.cutover-${cutover_timestamp}.log"
-    local cutover_log_symlink="${pghome}/.cutover.log"
+    local cutover_log="${PGTWIN_MIGRATE_STATE_DIR}/cutover-${cutover_timestamp}.log"
+    local cutover_log_symlink="${PGTWIN_MIGRATE_STATE_DIR}/cutover.log"
 
     if [ -f "$cutover_state_file" ]; then
         ocf_log info "Cutover already in progress"
@@ -3224,6 +3246,8 @@ start_async_cutover_v2() {
     ocf_log info "  From: $current_production ($old_direction replication)"
     ocf_log info "  To: $desired_production ($new_direction replication)"
     ocf_log info "  Log: $cutover_log"
+
+    ensure_cutover_state_dir || return 1
 
     # Create state file
     cat > "$cutover_state_file" <<EOF
@@ -3239,10 +3263,8 @@ v2_desired_production='$desired_production'
 v2_old_direction='$old_direction'
 v2_new_direction='$new_direction'
 EOF
-    chown postgres:postgres "$cutover_state_file"
 
     touch "$cutover_log"
-    chown postgres:postgres "$cutover_log"
     rm -f "$cutover_log_symlink"
     ln -s "$(basename "$cutover_log")" "$cutover_log_symlink"
 
@@ -3287,13 +3309,13 @@ start_async_cutover() {
     # Dynamically discover from target cluster configuration (works across failovers)
     local pghome=$(get_cluster_pghome "target")
     # Include resource instance name to avoid confusion with other migration resources
-    local cutover_state_file="${pghome}/.cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
+    local cutover_state_file="${PGTWIN_MIGRATE_STATE_DIR}/cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
 
     # ENHANCEMENT v1.6.18: Timestamped cutover logs for history retention
     # Generate unique log filename with timestamp
     local cutover_timestamp=$(date '+%Y%m%d-%H%M%S')
-    local cutover_log="${pghome}/.cutover-${cutover_timestamp}.log"
-    local cutover_log_symlink="${pghome}/.cutover.log"
+    local cutover_log="${PGTWIN_MIGRATE_STATE_DIR}/cutover-${cutover_timestamp}.log"
+    local cutover_log_symlink="${PGTWIN_MIGRATE_STATE_DIR}/cutover.log"
 
     # Check if cutover already in progress
     if [ -f "$cutover_state_file" ]; then
@@ -3307,6 +3329,8 @@ start_async_cutover() {
         ocf_log info "Debug mode ENABLED - bash tracing (set -x) will be used"
     fi
 
+    ensure_cutover_state_dir || return 1
+
     # Create state file with initial status
     # Note: Values must be quoted for safe sourcing (shell special chars)
     cat > "$cutover_state_file" <<EOF
@@ -3318,11 +3342,9 @@ error_message=''
 failed_step=''
 cutover_log='$cutover_log'
 EOF
-    chown postgres:postgres "$cutover_state_file"
 
     # Create timestamped log file with correct ownership
     touch "$cutover_log"
-    chown postgres:postgres "$cutover_log"
 
     # Create/update symlink to latest log for convenience
     rm -f "$cutover_log_symlink"
@@ -3361,7 +3383,7 @@ check_cutover_progress() {
     # Dynamically discover from target cluster configuration (works across failovers)
     local pghome=$(get_cluster_pghome "target")
     # Include resource instance name to avoid confusion with other migration resources
-    local cutover_state_file="${pghome}/.cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
+    local cutover_state_file="${PGTWIN_MIGRATE_STATE_DIR}/cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
 
     if [ ! -f "$cutover_state_file" ]; then
         # No cutover in progress
@@ -3374,7 +3396,7 @@ check_cutover_progress() {
     # ENHANCEMENT v1.6.18: Use cutover_log from state file if available
     # Fallback to symlink for compatibility with older state files
     if [ -z "$cutover_log" ]; then
-        cutover_log="${pghome}/.cutover.log"
+        cutover_log="${PGTWIN_MIGRATE_STATE_DIR}/cutover.log"
     fi
 
     # Check cutover status using AUTHORITATIVE state file fields
@@ -3516,11 +3538,11 @@ pgtwin_migrate_prepare_cutover_v2() {
     . ${OCF_FUNCTIONS_DIR}/ocf-shellfuncs
 
     local pghome=$(get_cluster_pghome "target")
-    local cutover_state_file="${pghome}/.cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
+    local cutover_state_file="${PGTWIN_MIGRATE_STATE_DIR}/cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
 
     source "$cutover_state_file"
     if [ -z "$cutover_log" ]; then
-        cutover_log="${pghome}/.cutover.log"
+        cutover_log="${PGTWIN_MIGRATE_STATE_DIR}/cutover.log"
     fi
 
     log_ts "=========================================="
@@ -3996,13 +4018,13 @@ pgtwin_migrate_prepare_cutover() {
     # Use PGHOME for state file (not PGDATA to avoid basebackup contamination)
     local pghome=$(get_cluster_pghome "source")
     # Include resource instance name to avoid confusion with other migration resources
-    local cutover_state_file="${pghome}/.cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
+    local cutover_state_file="${PGTWIN_MIGRATE_STATE_DIR}/cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
 
     # Read cutover_log path from state file
     source "$cutover_state_file"
     if [ -z "$cutover_log" ]; then
         # Fallback for compatibility
-        cutover_log="${pghome}/.cutover.log"
+        cutover_log="${PGTWIN_MIGRATE_STATE_DIR}/cutover.log"
     fi
 
     log_ts "=========================================="
@@ -5054,7 +5076,7 @@ pgtwin_migrate_monitor() {
     # v2.0: Check for cutover by comparing production_cluster parameter with CIB state
     # This replaces the old cutover_ready=true mechanism
     local target_pghome=$(get_cluster_pghome "target")
-    local cutover_state_file="${target_pghome}/.cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
+    local cutover_state_file="${PGTWIN_MIGRATE_STATE_DIR}/cutover_in_progress_${OCF_RESOURCE_INSTANCE}"
 
     # Check if cutover already in progress
     if [ -f "$cutover_state_file" ]; then

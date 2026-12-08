@@ -4,7 +4,7 @@
 # without it every scan failed with "command not found"
 # usage: unit.sh [agent file]   (default: the pgtwin in this checkout)
 RA=${1:-$(dirname "$0")/../../pgtwin}
-eval "$(sed -n '/^snapshot_pg_logs() {/,/^}/p;/^new_pg_log_text() {/,/^}/p;/^standby_start_failed_for_missing_wal() {/,/^}/p' "$RA")"
+eval "$(sed -n '/^pgtwin_clear_path() {/,/^}/p;/^pgtwin_write() {/,/^}/p;/^snapshot_pg_logs() {/,/^}/p;/^new_pg_log_text() {/,/^}/p;/^standby_start_failed_for_missing_wal() {/,/^}/p' "$RA")"
 CONF_log_destination=stderr CONF_syslog_ident=
 get_pg_config_value() { local v="CONF_$1"; echo "${!v}"; }
 T=$(mktemp -d); LD=$T/log; mkdir $LD
