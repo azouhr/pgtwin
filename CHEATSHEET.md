@@ -126,7 +126,7 @@ sudo -u postgres psql -c "SHOW synchronous_standby_names;"  # For sync: '*' or n
 ### Manual Failover
 
 ```bash
-# Move primary to specific node
+# Move primary to specific node (planned switchover, the fastest way)
 sudo crm resource move postgres-clone psql2
 
 # Watch failover happen
@@ -135,6 +135,13 @@ watch -n 2 'sudo crm status'
 # CRITICAL: Always clear move constraint after!
 sudo crm resource clear postgres-clone
 ```
+
+A planned switchover hands over without the promotion checks when the old primary shut down cleanly and
+the standby has received its shutdown checkpoint (log lines `handover: recorded clean shutdown` on the old
+primary, `handover: ... promoting without further checks` on the new one). The record is the private attrd
+attribute `pgtwin-handover-lsn-<resource>` (`attrd_updater -Q -A -n pgtwin-handover-lsn-<resource>`); it is
+not in the CIB. If the condition is not met (no streaming standby, unclean stop, record older than 120 s,
+other timeline), the promotion runs the normal checks. The node clocks must agree within a few seconds (NTP).
 
 ### Automatic Failover (Simulate)
 
