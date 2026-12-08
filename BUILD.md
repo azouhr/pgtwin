@@ -127,7 +127,7 @@ sudo rm -rf /usr/share/doc/pgtwin
 # The tarball is a git archive of HEAD; uncommitted changes are not included.
 make tarball
 
-# Result: pgtwin-1.8.5.tar.xz (Source0 of pgtwin.spec)
+# Result: pgtwin-1.8.6.tar.xz (Source0 of pgtwin.spec)
 ```
 
 ### Updating Version
