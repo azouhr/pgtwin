@@ -9,7 +9,7 @@
 - 2 Linux nodes (SUSE/openSUSE/RHEL/CentOS)
 - **Choose deployment mode**:
   - **Bare-Metal**: PostgreSQL 17.x installed on both nodes
-  - **Container**: Podman or Docker installed (PostgreSQL runs in containers)
+  - **Container**: Podman and nsenter installed (PostgreSQL runs in containers)
 - Pacemaker 3.0.1+ and Corosync installed
 - Network connectivity between nodes
 - Optional: Shared block device for SBD STONITH fencing
@@ -545,84 +545,87 @@ sudo crm node standby pg2
 
 > ⚠️ **EXPERIMENTAL FEATURE**
 >
-> Container mode is an experimental feature that has received limited production testing.
-> While the implementation is technically sound and uses secure `--user` flag for proper
-> UID/GID isolation, this deployment mode is newer than bare-metal deployments.
->
-> **Recommendations**:
-> - ✅ Use for testing and development environments
-> - ✅ Use when PostgreSQL packages are not available for your platform
-> - ⚠️ **For production**: Prefer bare-metal mode (section 2.6.1) until more field testing
-> - ⚠️ Requires Podman 3.0+ or Docker 20.10+
-> - ⚠️ Test thoroughly in staging before production use
->
-> **Status**: Experimental - Feedback Welcome
+> Container mode has received limited production testing. For production, prefer bare-metal mode
+> (section 2.6.1). Test it in staging first.
 
-**If using container mode** (PostgreSQL runs in containers):
+**How it works**: Pacemaker, Corosync and the agent stay on the host. On each node the agent keeps one
+container (`container_name`) running as a shell around the image's PostgreSQL binaries and starts and stops
+PostgreSQL in it with `pg_ctl`, as on bare metal. Every PostgreSQL command of the agent enters the container
+as the host's PostgreSQL user (same UID/GID, `nsenter` into the container's namespaces and cgroup). Nothing in
+the container runs as root, data and configuration stay on the host. The container is created with:
 
-**Step 1: Install Container Runtime** (Both Nodes)
+- `--user <uid>:<gid>` and `--passwd-entry`/`--group-entry` of the host user: PGDATA keeps its host ownership,
+  the image's `/etc/passwd` is not changed.
+- a bind mount of the **parent directory** of PGDATA (usually `/var/lib/pgsql` with `.pgpass`) at the same
+  path, and of `/run/postgresql` (socket for local clients on the host);
+- `--network host`, `--init`, `--entrypoint tail` (the image's entrypoint script is not run),
+  `--image-volume ignore`, `--no-healthcheck`, `--security-opt label=disable` (no SELinux relabelling of PGDATA).
+
+The create arguments and the image ID are stored as a hash in the label `pgtwin.spec`. When they change (new
+pgtwin, changed parameters, image pulled again), the agent creates the container again the next time it starts
+PostgreSQL. A running PostgreSQL is never moved.
+
+**Requirements** (both nodes):
+- Podman (Docker is not supported: `--passwd-entry` and `--image-volume` are Podman options) and `nsenter`
+  (util-linux).
+- `pg_major_version` is required: it must match the data directory and the image (checked at start).
+- The image must contain every extension your databases use (e.g. `dblink`, `pg_stat_statements` from
+  `-contrib` packages).
+- Pull the image in advance (`podman pull <image>`). A pull during the start counts against the start timeout.
+  With an image from a private registry or a pinned digest, tag it locally and set `container_image`.
+
+**Step 1: Install Podman** (Both Nodes)
 
 ```bash
-# Install Podman (recommended) or Docker
 sudo zypper install podman
-
-# Verify installation
 podman --version
 ```
 
 **Step 2: Create PostgreSQL User** (Both Nodes)
 
 Container mode requires a user on the host that matches the `pguser` parameter you'll configure in step 2.7.
-
-**Default configuration** (`pguser` not specified, defaults to "postgres"):
-
-```bash
-# Check if postgres user exists
-if ! id postgres &>/dev/null; then
-    echo "Creating postgres user and group..."
-    sudo groupadd -r postgres
-    sudo useradd -r -g postgres -d /var/lib/pgsql -s /bin/bash -c "PostgreSQL Server" postgres
-    sudo mkdir -p /var/lib/pgsql/data
-    sudo chown postgres:postgres /var/lib/pgsql
-fi
-
-# Verify
-id postgres
-# Expected: uid=26(postgres) gid=26(postgres)  [openSUSE]
-#           uid=999(postgres) gid=999(postgres) [RHEL/CentOS]
-```
-
-**Custom username** (if you plan to use `pguser="dbadmin"` or similar):
+PGDATA and its parent directory must belong to this user.
 
 ```bash
-# Example: Creating "dbadmin" user instead of "postgres"
-PGUSER="dbadmin"  # ← Change this to match your pguser parameter
-
+PGUSER="postgres"  # ← must match the pguser parameter (default postgres)
 if ! id "$PGUSER" &>/dev/null; then
-    echo "Creating $PGUSER user and group..."
     sudo groupadd -r "$PGUSER"
     sudo useradd -r -g "$PGUSER" -d /var/lib/pgsql -s /bin/bash -c "PostgreSQL Server" "$PGUSER"
-    sudo mkdir -p /var/lib/pgsql/data
-    sudo chown "$PGUSER:$PGUSER" /var/lib/pgsql
 fi
+sudo mkdir -p /var/lib/pgsql/data
+sudo chown "$PGUSER:$PGUSER" /var/lib/pgsql /var/lib/pgsql/data
 ```
 
-**⚠️ CRITICAL**: The username created here **MUST** match the `pguser` parameter in your cluster configuration (step 2.7).
+**Step 3: Container Library** (Both Nodes)
 
-**Step 3: Install Container Library** (Both Nodes)
+The `pgtwin` package installs `/usr/lib/ocf/lib/heartbeat/pgtwin-container-lib.sh`. Without the package:
 
 ```bash
-# Install the container library
-sudo cp pgtwin-container-lib.sh /usr/lib/ocf/lib/heartbeat/pgtwin-container-lib.sh
-sudo chmod 644 /usr/lib/ocf/lib/heartbeat/pgtwin-container-lib.sh
+sudo install -m 0644 pgtwin-container-lib.sh /usr/lib/ocf/lib/heartbeat/pgtwin-container-lib.sh
 ```
 
+**Step 4: Pull the image** (Both Nodes)
+
+```bash
+sudo podman pull registry.opensuse.org/opensuse/postgres:17   # default when container_image is not set
+```
+
+**Notes**:
+- Change `container_mode` only while the resource is stopped. The agent refuses to start a second postmaster
+  on a PGDATA that is in use.
+- PostgreSQL writes its log on the host (PGDATA). `log_destination=syslog` from inside the container does
+  not reach the host's journal.
+- Each command the agent sends costs about 20 ms more than on bare metal; container start and creation
+  are part of the start operation.
+- **Upgrading from pgtwin 1.6.5 to 1.8.5 container mode on SELinux hosts**: these versions mounted PGDATA
+  with `:Z`, which relabels it to `container_file_t`. Bare-metal PostgreSQL then fails with
+  "Permission denied". Restore the labels with `restorecon -RF /var/lib/pgsql` (`-F`: the type is
+  customizable, plain `-R` keeps it).
+
 **Container Mode Benefits**:
-- ✅ No PostgreSQL packages needed on host
-- ✅ Easy version switching (change `pg_major_version` parameter)
-- ✅ Container isolation
-- ✅ Same security model as bare-metal (uses `--user` flag)
-- ✅ Parallel operation of different versions of PostgreSQL (Vendor or PostgreSQL Version)
+- ✅ No PostgreSQL server packages needed on host
+- ✅ Version switching by image (`pg_major_version`, `container_image`)
+- ✅ Same file ownership as bare metal (host UID/GID, no root in the container)
 
 **Ready** - proceed to section 2.7.
 
@@ -651,9 +654,9 @@ clone in section 2.8, not on the primitive.
 | `pg_bindir` | Optional | - | Directory of the PostgreSQL binaries (default `/usr/bin`) |
 | `pguser` | Optional | Optional | **If set, must match host username** |
 | `container_mode` | - | **"true"** | Enables container mode |
-| `pg_major_version` | - | **"17"** | PostgreSQL major version |
-| `container_name` | - | **"postgres-ha"** | Container name |
-| `container_image` | - | Optional | Custom image (auto-detected if not set) |
+| `pg_major_version` | - | **Required**, e.g. "17" | Major version of the data directory and the image |
+| `container_name` | - | Optional | Container name (default "postgres-ha") |
+| `container_image` | - | Optional | Image (default `registry.opensuse.org/opensuse/postgres:<pg_major_version>`) |
 
 **Example: Bare-Metal Configuration**
 
@@ -1353,15 +1356,16 @@ If you're setting up a new cluster, you don't need this section.
 
 ### Overview
 
-Migrating from bare-metal to container mode is straightforward since v1.6.7+ uses the `--user` flag to run containers as the host's postgres user.
+Migrating from bare-metal to container mode keeps PGDATA as it is: the container runs as the host's PostgreSQL
+user (`--user` plus `--passwd-entry`) and mounts the parent directory of PGDATA at the same path.
 
 **Key Principle**: Container will run as whatever user owns PGDATA, so keep ownership unchanged.
 
 ### Prerequisites
 
 - Existing bare-metal cluster running pgtwin
-- Podman or Docker installed on both nodes
-- pgtwin v1.6.7+ and container library installed
+- Podman and nsenter installed on both nodes, the image pulled (section 2.6.2)
+- pgtwin with this container library (earlier container modes are broken, see CHANGELOG)
 
 ### Migration Procedure
 
@@ -1609,12 +1613,12 @@ useradd -r -u 555 -g postgres2 -d /var/lib/pgsql2 -s /bin/bash postgres2
 sudo ./container-mode-primary-init.sh
 
 # Instance 2: Staging (postgres1 user)
-sudo PGUSER=postgres1 PGDATA=/var/lib/pgsql1/data \
+sudo PGUSER=postgres1 PGDATA=/var/lib/pgsql1/data PGPORT=5433 \
      REPLICATION_PASSWORD=staging123 \
      ./container-mode-primary-init.sh
 
 # Instance 3: Development (postgres2 user)
-sudo PGUSER=postgres2 PGDATA=/var/lib/pgsql2/data \
+sudo PGUSER=postgres2 PGDATA=/var/lib/pgsql2/data PGPORT=5434 \
      REPLICATION_PASSWORD=dev123 \
      ./container-mode-primary-init.sh
 ```
@@ -1707,25 +1711,20 @@ sudo crm configure clone postgres2-clone postgres2-db \
 
 ### How Container UID Mapping Works
 
-The container user is always named "postgres", but its UID changes to match the host user:
+Each instance's container runs as its host user, with a passwd entry of the same name:
 
 ```
-Host: postgres1 (UID 475)  →  Container: postgres (UID 475)
-Host: postgres2 (UID 555)  →  Container: postgres (UID 555)
+Host: postgres1 (UID 475)  →  container postgres1-ha: --user 475:475, passwd entry postgres1
+Host: postgres2 (UID 555)  →  container postgres2-ha: --user 555:555, passwd entry postgres2
 ```
 
-This is handled automatically by `pgtwin_fix_container_user_id()` function which:
-1. Detects host user UID:GID
-2. Modifies container's `/etc/passwd` and `/etc/group`
-3. Changes postgres user UID:GID to match host
-
-**No permission issues** - Container postgres (UID 475) can access files owned by host postgres1 (UID 475).
+The image's `/etc/passwd` is not changed and the container is not restarted. Files in PGDATA keep their host
+ownership. The superuser role created by `initdb` has the name of the host user.
 
 ### Key Points
 
 ✅ **Separate HOME directories** - Each user has own .pgpass file
-✅ **Automatic UID matching** - Container postgres UID changes to match host user
-✅ **No duplicate users** - Container user always named "postgres"
+✅ **UID matching by Podman** - `--user` plus `--passwd-entry` per instance
 ✅ **Port isolation** - Each instance uses different port
 ✅ **Resource isolation** - Different system users prevent cross-contamination
 
