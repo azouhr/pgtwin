@@ -2022,7 +2022,7 @@ setup_publication() {
 SET default_transaction_read_only = off;
 CREATE PUBLICATION ${pub_name} FOR ALL TABLES;
 EOF
-        run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -f "$tmpfile" >/dev/null 2>&1
+        run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -v ON_ERROR_STOP=1 -f - < "$tmpfile" >/dev/null 2>&1
         local rc=$?
         rm -f "$tmpfile"
         if [ $rc -ne 0 ]; then
@@ -2073,7 +2073,7 @@ setup_subscription() {
 SET default_transaction_read_only = off;
 CREATE SUBSCRIPTION ${sub_name} CONNECTION '${conn_str}' PUBLICATION ${pub_name} WITH (create_slot = true, slot_name = '${slot_name}', copy_data = ${copy_data});
 EOF
-        run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -f "$tmpfile" >/dev/null 2>&1
+        run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -v ON_ERROR_STOP=1 -f - < "$tmpfile" >/dev/null 2>&1
         local rc=$?
         rm -f "$tmpfile"
         if [ $rc -ne 0 ]; then
@@ -2435,7 +2435,7 @@ WITH (
 );
 EOF
         run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" \
-            -U "$OCF_RESKEY_migration_dbuser" -d "$database" -f "$tmpfile" >/dev/null 2>&1
+            -U "$OCF_RESKEY_migration_dbuser" -d "$database" -v ON_ERROR_STOP=1 -f - < "$tmpfile" >/dev/null 2>&1
         local rc=$?
         rm -f "$tmpfile"
         if [ $rc -ne 0 ]; then

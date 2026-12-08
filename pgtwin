@@ -60,12 +60,50 @@ run_as_pguser() {
     setpriv --reuid="$pguid" --regid="$pggid" --clear-groups "$@"
 }
 
-# Load container library (provides seamless container/bare-metal support)
+# Load container library (provides seamless container/bare-metal support).
+# Only from OCF_FUNCTIONS_DIR: the agent runs as root, so it must never source
+# a file from a world-writable place such as /tmp.
 if [ -f "${OCF_FUNCTIONS_DIR}/pgtwin-container-lib.sh" ]; then
     . "${OCF_FUNCTIONS_DIR}/pgtwin-container-lib.sh"
-elif [ -f "/tmp/pgtwin-container-lib.sh" ]; then
-    . "/tmp/pgtwin-container-lib.sh"
 fi
+
+# Temporary files
+#
+# The agent runs as root. A temp file under a guessable name in a directory
+# that other users can write to (/tmp/.pgtwin_x.$$) lets a local user plant a
+# symlink and make root overwrite or read another file. So every temp file
+# goes into one private directory per agent run:
+# - mktemp -d gives a random name, mode 0700, and fails rather than reuse an
+#   existing path, so nothing inside can be prepared by another user
+# - it lives in HA_RSCTMP (/run/resource-agents, root only) when available
+# - the EXIT trap in main removes it; directories of runs that were killed
+#   are removed after a day by the next run
+# Fixed names inside the directory are safe, which also lets command
+# substitutions of the same run share files (peer probe cache).
+PGTWIN_TMPDIR=""
+
+pgtwin_tmpdir_init() {
+    local base="${HA_RSCTMP:-/run/resource-agents}"
+    [ -n "${PGTWIN_TMPDIR}" ] && [ -d "${PGTWIN_TMPDIR}" ] && return 0
+    if [ -d "${base}" ]; then
+        find "${base}" -maxdepth 1 -type d -name 'pgtwin-run.*' -mmin +1440 \
+            -exec rm -rf {} + 2>/dev/null
+        PGTWIN_TMPDIR=$(mktemp -d "${base}/pgtwin-run.XXXXXX" 2>/dev/null)
+    fi
+    [ -z "${PGTWIN_TMPDIR}" ] && PGTWIN_TMPDIR=$(mktemp -d 2>/dev/null)
+    [ -n "${PGTWIN_TMPDIR}" ] && [ -d "${PGTWIN_TMPDIR}" ]
+}
+
+# pgtwin_mktemp <name>: create an empty file in the private directory and
+# print its path. Fails (no output) if there is no private directory.
+pgtwin_mktemp() {
+    [ -n "${PGTWIN_TMPDIR}" ] && [ -d "${PGTWIN_TMPDIR}" ] || return 1
+    mktemp "${PGTWIN_TMPDIR}/${1:-tmp}.XXXXXX" 2>/dev/null
+}
+
+pgtwin_tmpdir_cleanup() {
+    [ -n "${PGTWIN_TMPDIR}" ] && [ -d "${PGTWIN_TMPDIR}" ] && rm -rf "${PGTWIN_TMPDIR}"
+}
 
 # OCF return codes for promoted/master state
 : ${OCF_RUNNING_PROMOTED:=8}
@@ -619,11 +657,7 @@ get_application_name() {
         APPLICATION_NAME="${OCF_RESKEY_application_name}"
     else
         # Fallback to hostname, but sanitize it (replace hyphens with underscores)
-        # Avoid command substitution by using temp file
-        hostname -s > /tmp/.pgtwin_hostname.$$
-        tr '-' '_' < /tmp/.pgtwin_hostname.$$ > /tmp/.pgtwin_appname.$$
-        read APPLICATION_NAME < /tmp/.pgtwin_appname.$$
-        rm -f /tmp/.pgtwin_hostname.$$ /tmp/.pgtwin_appname.$$
+        APPLICATION_NAME=$(hostname -s | tr '-' '_')
     fi
 }
 
@@ -1048,8 +1082,12 @@ peer_probe() {
     local peer="$1" peer_host rep_user opts="" out err rc errf cache r
     # One probe per agent run: rule 2 and rule 1a both ask within the same
     # monitor, and against a dead host every probe costs the connect timeout
-    # ($$ is the agent's PID also inside command substitutions)
-    cache="${HA_RSCTMP:-/tmp}/pgtwin-probe.$$.${peer}"
+    # (the private temp directory is shared by command substitutions)
+    if [ -z "${PGTWIN_TMPDIR}" ] || [ ! -d "${PGTWIN_TMPDIR}" ]; then
+        peer_probe_once "$peer"
+        return 0
+    fi
+    cache="${PGTWIN_TMPDIR}/probe.${peer}"
     if [ -f "$cache" ]; then
         cat "$cache"
         return 0
@@ -1064,7 +1102,7 @@ peer_probe_once() {
     peer_host=$(resolve_cluster_node_to_hostname "$peer")
     rep_user=$(get_replication_user 2>/dev/null)
     [ -n "$rep_user" ] && opts="-U ${rep_user} -d postgres"
-    errf=$(mktemp "${HA_RSCTMP:-/tmp}/pgtwin-probe.XXXXXX" 2>/dev/null) || errf=/dev/null
+    errf=$(pgtwin_mktemp probe-err) || errf=/dev/null
     out=$(run_as_pguser sh -c "${REMOTE_PGENV} PGCONNECT_TIMEOUT=2 ${PSQL} -h ${peer_host} -p ${OCF_RESKEY_pgport} ${opts} -Atc \"SELECT pg_is_in_recovery()\"" 2>"$errf")
     rc=$?
     err=""
@@ -1823,10 +1861,7 @@ ensure_pgpass() {
         ocf_log info "Copying .pgpass from ${OCF_RESKEY_pgpassfile} to $standard_pgpass"
         cp "${OCF_RESKEY_pgpassfile}" "$standard_pgpass"
 
-        # Get group name without command substitution
-        id -gn ${OCF_RESKEY_pguser} > /tmp/.pgtwin_group.$$
-        read pguser_group < /tmp/.pgtwin_group.$$
-        rm -f /tmp/.pgtwin_group.$$
+        pguser_group=$(id -gn ${OCF_RESKEY_pguser})
 
         chown ${OCF_RESKEY_pguser}:${pguser_group} "$standard_pgpass"
         chmod 600 "$standard_pgpass"
@@ -2733,13 +2768,9 @@ pgsql_monitor() {
     # This makes Pacemaker retry the start operation immediately instead of waiting
     local rc_file="${state_dir}/.pgtwin_basebackup_rc"
     if [ -f "${rc_file}" ]; then
-        # Calculate file age without command substitution
         local now_ts rc_file_ts rc_age
-        date +%s > /tmp/.pgtwin_now.$$
-        read now_ts < /tmp/.pgtwin_now.$$
-        stat -c %Y "${rc_file}" 2>/dev/null > /tmp/.pgtwin_rctime.$$ || echo 0 > /tmp/.pgtwin_rctime.$$
-        read rc_file_ts < /tmp/.pgtwin_rctime.$$
-        rm -f /tmp/.pgtwin_now.$$ /tmp/.pgtwin_rctime.$$
+        now_ts=$(date +%s)
+        rc_file_ts=$(stat -c %Y "${rc_file}" 2>/dev/null) || rc_file_ts=0
         rc_age=$((now_ts - rc_file_ts))
 
         if [ "$rc_age" -lt 30 ]; then
@@ -3560,10 +3591,8 @@ pgsql_start() {
 
         # CRITICAL: pg_basebackup requires PGDATA to be completely empty
         # Check for any leftover files and fail with clear error
-        find "${PGDATA}" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l > /tmp/.pgtwin_filecount.$$
         local file_count
-        read file_count < /tmp/.pgtwin_filecount.$$
-        rm -f /tmp/.pgtwin_filecount.$$
+        file_count=$(find "${PGDATA}" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
 
         # A data directory without a cluster can still hold the files pgtwin
         # writes itself (demote/finalize on a node whose PGDATA was emptied):
@@ -4994,12 +5023,14 @@ recover_standby() {
             esac
 
             # Run pg_rewind with proper environment variable passing
+            local rewind_log
+            rewind_log=$(pgtwin_mktemp pg_rewind.log) || rewind_log=/dev/null
             ocf_log info "Executing pg_rewind to sync from ${primary_host}"
             run_as_pguser env PGPASSFILE="${pgpass_file}" \
                 ${PG_REWIND} \
                 --target-pgdata="${PGDATA}" \
                 --source-server="host=${primary_host} port=${OCF_RESKEY_pgport} user=${rep_user} dbname=postgres sslmode=prefer${REMOTE_CONNINFO}" \
-                --progress 2>&1 | tee /tmp/pg_rewind_$$.log
+                --progress 2>&1 | tee "${rewind_log}"
             rc=${PIPESTATUS[0]}
 
             # Put the signal files back (finalize_standby_config recreates
@@ -5015,13 +5046,13 @@ recover_standby() {
             done
 
             if [ $rc -eq 0 ]; then
-                if grep -q "no rewind required" /tmp/pg_rewind_$$.log 2>/dev/null; then
+                if grep -q "no rewind required" "${rewind_log}" 2>/dev/null; then
                     REWIND_NOOP=1
                     ocf_log info "pg_rewind completed successfully (no rewind required, data directory unchanged)"
                 else
                     ocf_log info "pg_rewind completed successfully"
                 fi
-                rm -f /tmp/pg_rewind_$$.log
+                [ "${rewind_log}" != /dev/null ] && rm -f "${rewind_log}"
 
                 # Finalize standby configuration (creates standby.signal and postgresql.auto.conf)
                 finalize_standby_config "${primary_host}" "${rep_user}"
@@ -5032,8 +5063,8 @@ recover_standby() {
 
                 return 0
             else
-                ocf_log warn "pg_rewind failed with exit code $rc, see log: /tmp/pg_rewind_$$.log"
-                ocf_log warn "pg_rewind output: $(cat /tmp/pg_rewind_$$.log | head -20)"
+                ocf_log warn "pg_rewind failed with exit code $rc"
+                ocf_log warn "pg_rewind output: $(head -20 "${rewind_log}" 2>/dev/null)"
                 ocf_log warn "Falling back to full basebackup"
             fi
         fi
@@ -5219,11 +5250,8 @@ user=${rep_user}
 timeout=${OCF_RESKEY_basebackup_timeout}
 pgdata=${PGDATA}
 EOF
-    # Get group name without command substitution
-    id -gn ${OCF_RESKEY_pguser} > /tmp/.pgtwin_pidfile_group.$$
     local pidfile_group
-    read pidfile_group < /tmp/.pgtwin_pidfile_group.$$
-    rm -f /tmp/.pgtwin_pidfile_group.$$
+    pidfile_group=$(id -gn ${OCF_RESKEY_pguser})
     chown ${OCF_RESKEY_pguser}:${pidfile_group} "${pid_file}"
 
     # BUG FIX v1.6.17: Pre-create log file with correct ownership
@@ -5632,8 +5660,13 @@ pgsql_validate() {
 #######################################################################
 # Main
 
-# Per-run peer probe cache (peer_probe)
-trap 'rm -f "${HA_RSCTMP:-/tmp}"/pgtwin-probe.$$.* 2>/dev/null' EXIT
+# Private temp directory for this run (see pgtwin_tmpdir_init); not needed
+# for meta-data, which may run without root
+case "$__OCF_ACTION" in
+meta-data|usage|help) ;;
+*)  pgtwin_tmpdir_init || ocf_log warn "Cannot create a private temp directory; running without temp files"
+    trap 'pgtwin_tmpdir_cleanup' EXIT ;;
+esac
 
 case "$__OCF_ACTION" in
 meta-data)	meta_data

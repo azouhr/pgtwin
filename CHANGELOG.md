@@ -1,3 +1,22 @@
+## [Unreleased]
+
+### Security
+- **pgtwin no longer sources `/tmp/pgtwin-container-lib.sh`.** If the container library was missing from
+  `OCF_FUNCTIONS_DIR`, the agent (running as root) loaded it from `/tmp`, so any local user, `postgres` included,
+  could run code as root within one monitor interval. It was a development aid; the library is packaged since
+  1.8.5. Reported by dmkif.
+- **No more temp files under guessable names in `/tmp`.** The agent wrote `/tmp/.pgtwin_<x>.$$` and
+  `/tmp/pg_rewind_$$.log` as root, which allows symlink attacks by local users. New helpers
+  `pgtwin_tmpdir_init` / `pgtwin_mktemp`: one private directory per agent run (`mktemp -d`, mode 0700, in
+  `HA_RSCTMP`), removed on exit; directories of killed runs are removed after a day. The peer probe cache and
+  the pg_rewind log use it; the other temp files only held one command's output and are now command
+  substitutions. A failed pg_rewind's output stays in the log (first 20 lines), the file is not kept.
+
+### Fixed
+- **pgtwin-migrate: SQL with `read_only_override` could not run.** The SQL went into a root-owned `mktemp`
+  file (mode 0600) and `psql -f` ran as postgres, which cannot open it. The file is now fed on stdin by the
+  root shell, with `ON_ERROR_STOP=1` so an SQL error still fails the step.
+
 ## [1.8.5] - 2026-12-07
 
 Release notes: `releasenotes/RELEASE_v1.8.5.md`. Contributed by dmkif (PR #20).
