@@ -275,48 +275,49 @@ archive_command has error handling # Prevent archive failures from blocking writ
 
 #### 2.2.7 Container Mode Support
 
-pgtwin supports running PostgreSQL in **containers** (Podman or Docker):
+pgtwin supports running PostgreSQL in a **Podman container**:
 
 ```
 Traditional (bare-metal):              Container mode:
 ┌──────────────────────┐              ┌──────────────────────┐
 │ pgtwin               │              │ pgtwin               │
-│   ↓                  │              │   ↓                  │
-│ pg_ctl → PostgreSQL  │              │ podman → container   │
-│   ↓                  │              │   ↓                  │
+│   ↓                  │              │   ↓ nsenter (as      │
+│ pg_ctl → PostgreSQL  │              │   ↓ host pg user)    │
+│   ↓                  │              │ container: pg_ctl →  │
 │ /var/lib/pgsql/data  │              │ PostgreSQL           │
-└──────────────────────┘              │   ↓                  │
-                                      │ /var/lib/pgsql/data  │
-                                      │ (bind mount)         │
+└──────────────────────┘              │   ↓ (bind mount of   │
+                                      │ /var/lib/pgsql)      │
                                       └──────────────────────┘
 ```
 
 **How it works:**
-- pgtwin detects `container_mode = true` parameter
-- Loads `pgtwin-container-lib.sh` library
-- All PostgreSQL commands (pg_ctl, psql, pg_basebackup) are **wrapped**
-- Wrapper transparently routes commands into container
-- **No code changes** in pgtwin core - same logic works for both modes
+- `container_mode=true` makes the agent load `pgtwin-container-lib.sh`.
+- `run_as_pguser`, through which the agent sends every PostgreSQL command, runs the command in the container
+  instead of on the host: it enters the container's namespaces and cgroup with `nsenter`, as the host's
+  PostgreSQL user, with a clean environment (`LC_MESSAGES=C`, `PGDATA`, `HOME`). The agent logic is the same
+  for both modes. Sourcing the library in bare-metal mode changes nothing.
+- The container is a shell around the image's binaries: `--init`, `--entrypoint tail`, no image entrypoint,
+  VOLUME or healthcheck, `--network host`.
 
 **Container lifecycle:**
 ```bash
 # Start:
-pgtwin → podman create + podman start (if not exists)
-       → podman exec pg_ctl start (if container exists)
+pgtwin → create the container if missing or created with other settings (label pgtwin.spec)
+       → podman start, check the image's major version against pg_major_version
+       → pg_ctl start in the container (postmaster in the container's cgroup)
 
 # Stop:
-pgtwin → podman exec pg_ctl stop
-       → (container remains running for monitoring)
+pgtwin → pg_ctl stop in the container → podman stop
 
 # Monitor:
-pgtwin → podman exec psql -c "SELECT pg_is_in_recovery()"
+pgtwin → psql ... in the container (one podman inspect per agent call, then nsenter)
 ```
 
 **Security model:**
-- Container runs as host's postgres UID:GID (using `--user` flag)
-- PGDATA owned by host's postgres user
-- No file ownership changes needed
-- Same security boundary as bare-metal
+- The container runs as the host's PostgreSQL UID:GID (`--user`, `--passwd-entry`, `--group-entry`)
+- PGDATA keeps its host ownership and SELinux label (`label=disable`, no `:Z`)
+- Nothing in the container runs as root; no `--privileged`
+- Same file access as bare metal
 
 **Why container mode?**
 - Multiple PostgreSQL versions on same host (PG17 + PG18 for migration)
@@ -599,7 +600,7 @@ Node2 loses network:
 | **pg_rewind** | Fast failover recovery | Reconciles timeline divergence without full rebuild |
 | **Replication monitoring** | Early failure detection | Monitors pg_stat_replication, auto-recovery on threshold |
 | **Configuration validation** | Prevent dangerous configs | Validates settings on start, blocks startup if critical errors |
-| **Container mode** | Run PostgreSQL in containers | Transparent command wrappers, same code for bare-metal and containers |
+| **Container mode** | Run PostgreSQL in containers | `run_as_pguser` enters the container, same code for bare-metal and containers |
 | **Notify support** | Dynamic sync/async switching | Receives Pacemaker notifications, adjusts sync mode automatically |
 | **Slot management** | Prevent WAL loss | Creates/manages replication slots, auto-cleanup when excessive |
 | **Timeline warning** | Early divergence detection | Non-blocking check warns of timeline issues before startup fails |
@@ -1337,7 +1338,7 @@ cat /var/lib/pgsql/data/.basebackup.log  # Basebackup progress
 **Philosophy**: Support modern deployment patterns without code duplication
 
 **Design approach**:
-- **Abstraction layer**: pgtwin-container-lib.sh provides transparent wrappers
+- **Abstraction layer**: pgtwin-container-lib.sh runs the agent's PostgreSQL commands in the container
 - **Same code**: pgtwin core logic unchanged for bare-metal vs. container
 - **Runtime detection**: `container_mode` parameter enables container support
 - **Security**: Container runs as host's postgres UID (same security model)

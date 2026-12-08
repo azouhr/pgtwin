@@ -36,7 +36,7 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:$PATH
 #   OCF_RESKEY_vip              - Virtual IP address (used to discover promoted node)
 #   OCF_RESKEY_container_mode   - Enable container mode (true/false)
 #   OCF_RESKEY_container_name   - Container name for PostgreSQL instance
-#   OCF_RESKEY_container_image  - Container image to use (default: registry.opensuse.org/devel/bci/tumbleweed/containerfile/opensuse/postgres:17.6-158.5)
+#   OCF_RESKEY_container_image  - Container image to use (default: registry.opensuse.org/opensuse/postgres:<pg_major_version>)
 #
 
 #######################################################################
@@ -46,8 +46,20 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:$PATH
 . ${OCF_FUNCTIONS_DIR}/ocf-shellfuncs
 
 # Helper function to run commands as PostgreSQL user
-# Uses setpriv instead of runuser to avoid PAM session logging noise
+# Uses setpriv instead of runuser to avoid PAM session logging noise.
+# Container mode: every PostgreSQL command of the agent goes through here and
+# runs in the container as the same user (pgtwin-container-lib.sh). Before
+# 1.8.6 these commands ran on the host while the monitor looked for the
+# postmaster in the container.
 run_as_pguser() {
+    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+        if ! type pgtwin_container_exec_as_pguser >/dev/null 2>&1; then
+            ocf_log err "Container mode needs ${OCF_FUNCTIONS_DIR}/pgtwin-container-lib.sh"
+            return 1
+        fi
+        pgtwin_container_exec_as_pguser "$@"
+        return $?
+    fi
     local pguser="${OCF_RESKEY_pguser:-postgres}"
     local pguid=$(id -u "$pguser" 2>/dev/null) || {
         ocf_log err "Cannot determine UID for user: $pguser"
@@ -58,6 +70,41 @@ run_as_pguser() {
         return 1
     }
     setpriv --reuid="$pguid" --regid="$pggid" --clear-groups "$@"
+}
+
+# Host PIDs of postmasters whose working directory is PGDATA, on the host or in
+# any container (a postmaster changes into its data directory; its parent is
+# not a postgres process). pgsql_is_running only looks where the current mode
+# runs PostgreSQL: after container_mode was changed while PostgreSQL ran, the
+# old postmaster is invisible to it, and a second postmaster on the same data
+# directory is not stopped by the postmaster.pid lock across PID namespaces.
+pgdata_postmasters() {
+    local pid ppid cwd real
+    real=$(readlink -f "${PGDATA}" 2>/dev/null)
+    for pid in $(pgrep -x postgres 2>/dev/null); do
+        ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+        [ "$(ps -o comm= -p "${ppid:-0}" 2>/dev/null)" = "postgres" ] && continue
+        cwd=$(readlink "/proc/${pid}/cwd" 2>/dev/null) || continue
+        if [ "$cwd" = "${PGDATA}" ] || [ "$cwd" = "$real" ]; then
+            echo "$pid"
+        fi
+    done
+}
+
+# True if the PostgreSQL tool exists where the agent runs it (the container in
+# container mode, the host otherwise)
+# (a path is checked with -x, a name is looked up in PATH)
+pg_tool_available() {
+    local tool="$1" check
+    case "$tool" in
+        /*) check="test -x '$tool'" ;;
+        *) check="command -v '$tool' >/dev/null 2>&1" ;;
+    esac
+    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+        run_as_pguser sh -c "$check" 2>/dev/null
+        return $?
+    fi
+    sh -c "$check"
 }
 
 # Load container library (provides seamless container/bare-metal support).
@@ -137,7 +184,7 @@ OCF_RESKEY_isolation_threshold_default="3"
 OCF_RESKEY_container_mode_default="false"
 OCF_RESKEY_pg_major_version_default=""
 OCF_RESKEY_container_name_default="postgres-ha"
-OCF_RESKEY_container_image_default="registry.opensuse.org/devel/bci/tumbleweed/containerfile/opensuse/postgres:17.6-158.5"
+OCF_RESKEY_container_image_default=""
 
 : ${OCF_RESKEY_pgdata=${OCF_RESKEY_pgdata_default}}
 : ${OCF_RESKEY_pghost=${OCF_RESKEY_pghost_default}}
@@ -485,11 +532,13 @@ If not specified, falls back to using node_list for promoted node discovery.
 <parameter name="container_mode" unique="0">
 <longdesc lang="en">
 Enable container mode for PostgreSQL. When true, PostgreSQL runs in a Podman container
-instead of directly on the host. This enables:
-- Easy version management and upgrades
-- Resource isolation (CPU, memory, I/O)
-- Clean separation between multiple PostgreSQL versions
-- Migration path between bare-metal and containerized deployments
+instead of directly on the host; Pacemaker, Corosync and the agent stay on the host.
+Every PostgreSQL command of the agent runs in the container as the host's pguser
+(same UID/GID, nothing runs as root in the container). The parent directory of
+pgdata (with .pgpass and the agent's state files) and /run/postgresql are
+bind-mounted at the same paths; pg_bindir is used inside the container.
+Needs podman, pgtwin-container-lib.sh and pg_major_version. Pull the image in
+advance: a pull during start counts against the start timeout.
 
 Default: false (bare-metal PostgreSQL)
 </longdesc>
@@ -499,22 +548,14 @@ Default: false (bare-metal PostgreSQL)
 
 <parameter name="pg_major_version" unique="0">
 <longdesc lang="en">
-PostgreSQL major version to use in container mode (e.g., "17", "16", "15").
-When specified, pgtwin automatically discovers and uses the latest available
-container image for that major version from the registry.
+PostgreSQL major version in container mode (e.g., "18"); required there. It must
+match PG_VERSION of the data directory and the image (checked at start).
+Without container_image the container is created from
+registry.opensuse.org/opensuse/postgres:&lt;pg_major_version&gt;, the newest minor
+release at the time the container is created. A new minor release is used when
+the container is created again (another image or parameter, see container_image).
 
-This provides:
-- Automatic minor version updates (e.g., 17.6 → 17.7)
-- No need to track specific image tags
-- Always uses the latest stable release for the major version
-
-Set to "auto" or leave empty to use container_image parameter instead.
-
-Examples:
-  pg_major_version="17"  → Uses latest PG 17 (e.g., 17.6-158.5)
-  pg_major_version="16"  → Uses latest PG 16 (e.g., 16.10-300.5)
-
-Default: "" (uses container_image parameter)
+Default: ""
 </longdesc>
 <shortdesc lang="en">PostgreSQL major version</shortdesc>
 <content type="string" default="${OCF_RESKEY_pg_major_version_default}" />
@@ -533,10 +574,12 @@ Default: postgres-ha
 
 <parameter name="container_image" unique="0">
 <longdesc lang="en">
-Container image to use for PostgreSQL when container_mode=true.
-Uses openSUSE BCI (Base Container Images) by default.
+Container image to use for PostgreSQL when container_mode=true. Pin a digest or
+a release tag for reproducible nodes. When the image or another container
+setting changes, pgtwin removes the container and creates it again the next
+time PostgreSQL is stopped and started (the container holds no state).
 
-Default: registry.opensuse.org/devel/bci/tumbleweed/containerfile/opensuse/postgres:17.6-158.5
+Default: "" (registry.opensuse.org/opensuse/postgres:&lt;pg_major_version&gt;)
 </longdesc>
 <shortdesc lang="en">Container image</shortdesc>
 <content type="string" default="${OCF_RESKEY_container_image_default}" />
@@ -1464,173 +1507,6 @@ get_cluster_node_name() {
     crm_node -n 2>/dev/null || hostname -s
 }
 
-#######################################################################
-# Container Mode Functions
-#
-# These functions provide podman container support for PostgreSQL.
-# When container_mode=true, all PostgreSQL operations are executed
-# inside containers instead of directly on the host.
-#######################################################################
-
-# Check if container exists
-container_exists() {
-    podman container exists "${OCF_RESKEY_container_name}" 2>/dev/null
-    return $?
-}
-
-# Check if container is running
-container_is_running() {
-    local state=$(podman inspect --format '{{.State.Running}}' "${OCF_RESKEY_container_name}" 2>/dev/null)
-    [ "$state" = "true" ]
-    return $?
-}
-
-# Create PostgreSQL container (does not start it)
-container_create() {
-    if container_exists; then
-        ocf_log debug "Container ${OCF_RESKEY_container_name} already exists"
-        return 0
-    fi
-
-    ocf_log info "Creating PostgreSQL container: ${OCF_RESKEY_container_name}"
-
-    # Pull image if not present
-    if ! podman image exists "${OCF_RESKEY_container_image}"; then
-        ocf_log info "Pulling container image: ${OCF_RESKEY_container_image}"
-        podman pull "${OCF_RESKEY_container_image}" || {
-            ocf_log err "Failed to pull container image: ${OCF_RESKEY_container_image}"
-            return $OCF_ERR_GENERIC
-        }
-    fi
-
-    # Create container with persistent storage
-    # Key design: Use --network host for HA cluster networking
-    # Data directory is bind-mounted from host
-    podman create \
-        --name "${OCF_RESKEY_container_name}" \
-        --network host \
-        --privileged \
-        -v "${PGDATA}:/var/lib/pgsql/data:Z" \
-        -e PGDATA="/var/lib/pgsql/data" \
-        "${OCF_RESKEY_container_image}" \
-        tail -f /dev/null
-
-    if [ $? -eq 0 ]; then
-        ocf_log info "Container ${OCF_RESKEY_container_name} created successfully"
-        return 0
-    else
-        ocf_log err "Failed to create container ${OCF_RESKEY_container_name}"
-        return $OCF_ERR_GENERIC
-    fi
-}
-
-# Start container (must already exist)
-container_start() {
-    if container_is_running; then
-        ocf_log debug "Container ${OCF_RESKEY_container_name} is already running"
-        return 0
-    fi
-
-    ocf_log info "Starting container: ${OCF_RESKEY_container_name}"
-    podman start "${OCF_RESKEY_container_name}" || {
-        ocf_log err "Failed to start container ${OCF_RESKEY_container_name}"
-        return $OCF_ERR_GENERIC
-    }
-
-    return 0
-}
-
-# Stop container
-container_stop() {
-    if ! container_is_running; then
-        ocf_log debug "Container ${OCF_RESKEY_container_name} is not running"
-        return 0
-    fi
-
-    ocf_log info "Stopping container: ${OCF_RESKEY_container_name}"
-    podman stop -t 60 "${OCF_RESKEY_container_name}" || {
-        ocf_log warn "Failed to stop container gracefully, forcing..."
-        podman kill "${OCF_RESKEY_container_name}"
-    }
-
-    return 0
-}
-
-# Remove container
-container_remove() {
-    if ! container_exists; then
-        return 0
-    fi
-
-    ocf_log info "Removing container: ${OCF_RESKEY_container_name}"
-    podman rm -f "${OCF_RESKEY_container_name}" >/dev/null 2>&1
-    return 0
-}
-
-# Execute command in container
-# Usage: container_exec [command...]
-container_exec() {
-    if ! container_is_running; then
-        ocf_log err "Cannot execute command: container ${OCF_RESKEY_container_name} is not running"
-        return $OCF_ERR_GENERIC
-    fi
-
-    podman exec "${OCF_RESKEY_container_name}" "$@"
-    return $?
-}
-
-# Execute command as postgres user in container
-# Usage: container_exec_as_postgres [command...]
-container_exec_as_postgres() {
-    container_exec runuser -u postgres -- "$@"
-    return $?
-}
-
-#######################################################################
-# Wrapper Functions for PostgreSQL Operations
-# These detect container mode and route commands appropriately
-#######################################################################
-
-# Wrapper for pg_ctl
-pg_ctl_wrapper() {
-    if [ "${OCF_RESKEY_container_mode}" = "true" ]; then
-        container_exec_as_postgres /usr/bin/pg_ctl "$@"
-    else
-        run_as_pguser "${PGCTL}" "$@"
-    fi
-    return $?
-}
-
-# Wrapper for psql
-psql_wrapper() {
-    if [ "${OCF_RESKEY_container_mode}" = "true" ]; then
-        container_exec_as_postgres /usr/bin/psql "$@"
-    else
-        run_as_pguser "${PSQL}" "$@"
-    fi
-    return $?
-}
-
-# Wrapper for pg_rewind
-pg_rewind_wrapper() {
-    if [ "${OCF_RESKEY_container_mode}" = "true" ]; then
-        container_exec_as_postgres /usr/bin/pg_rewind "$@"
-    else
-        run_as_pguser "${PG_REWIND}" "$@"
-    fi
-    return $?
-}
-
-# Wrapper for pg_basebackup
-pg_basebackup_wrapper() {
-    if [ "${OCF_RESKEY_container_mode}" = "true" ]; then
-        container_exec_as_postgres /usr/bin/pg_basebackup "$@"
-    else
-        run_as_pguser "${PG_BASEBACKUP}" "$@"
-    fi
-    return $?
-}
-
 # Parse .pgpass file to get replication credentials
 # Format: host:port:database:username:password
 parse_pgpass() {
@@ -2213,20 +2089,11 @@ check_postgresql_config() {
 }
 
 pgsql_is_running() {
-    if [ "${OCF_RESKEY_container_mode}" = "true" ]; then
-        # Container mode: check if container is running AND PostgreSQL is running inside
-        if ! container_is_running; then
-            return 1
-        fi
-
-        # Check if postmaster is running inside the container
-        if container_exec test -f /var/lib/pgsql/data/postmaster.pid 2>/dev/null; then
-            local PID=$(container_exec head -n 1 /var/lib/pgsql/data/postmaster.pid 2>/dev/null)
-            if [ -n "$PID" ] && container_exec kill -0 "$PID" 2>/dev/null; then
-                return 0
-            fi
-        fi
-        return 1
+    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+        # Container mode: the postmaster of PGDATA runs in the container (its
+        # PID in postmaster.pid is one of the container's PID namespace)
+        pgtwin_container_pg_running
+        return $?
     else
         # Bare-metal mode: traditional check
         if [ -f "${PGDATA}/postmaster.pid" ]; then
@@ -2283,14 +2150,8 @@ get_pg_config_value() {
     local param_name="$1"
     local config_value=""
 
-    # Use postgres -C to query configuration (works in both bare-metal and container mode)
-    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
-        # Container mode: run postgres -C inside container
-        config_value=$(container_exec_as_postgres "$POSTGRES" -C "$param_name" -D "${PGDATA}" 2>/dev/null)
-    else
-        # Bare-metal mode: run postgres -C directly
-        config_value=$(run_as_pguser "$POSTGRES" -C "$param_name" -D "${PGDATA}" 2>/dev/null)
-    fi
+    # postgres -C (run_as_pguser: in the container in container mode)
+    config_value=$(run_as_pguser "$POSTGRES" -C "$param_name" -D "${PGDATA}" 2>/dev/null)
 
     # Clean up the value (trim whitespace, remove quotes)
     config_value=$(echo "$config_value" | tr -d "' \"" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
@@ -3370,7 +3231,7 @@ standby_next_wal_lsn() {
     redo=$(echo "$cd" | sed -n "s/^Latest checkpoint's REDO location: *//p")
     tli=$(echo "$cd" | sed -n "s/^Latest checkpoint's TimeLineID: *//p")
     [[ "$redo" =~ ^[0-9A-F]+/[0-9A-F]+$ ]] && [[ "$tli" =~ ^[0-9]+$ ]] || return 1
-    [ -x "${OCF_RESKEY_pg_bindir}/pg_waldump" ] || return 1
+    pg_tool_available "${OCF_RESKEY_pg_bindir}/pg_waldump" || return 1
     out=$(run_as_pguser "${OCF_RESKEY_pg_bindir}/pg_waldump" -q -p "${PGDATA}/pg_wal" -t "$tli" -s "$redo" 2>&1 | tail -1)
     case "$out" in
         *"could not find any WAL file"*)
@@ -3514,6 +3375,15 @@ pgsql_start() {
         # Perform configuration check on already running instance
         check_postgresql_config
         return $OCF_SUCCESS
+    fi
+
+    # A postmaster on PGDATA that this mode does not see (container_mode
+    # changed while PostgreSQL ran): never start a second one
+    local foreign_pm
+    foreign_pm=$(pgdata_postmasters | tr '\n' ' ')
+    if [ -n "${foreign_pm% }" ]; then
+        ocf_exit_reason "A postmaster runs on ${PGDATA} (host PID ${foreign_pm% }) outside of what container_mode=${OCF_RESKEY_container_mode} looks at; stop it first (change container_mode only while the resource is stopped)"
+        return $OCF_ERR_GENERIC
     fi
 
     # Check if basebackup is in progress from previous start attempt
@@ -3714,7 +3584,7 @@ pgsql_start() {
         # Non-blocking timeline divergence warning (best effort)
         # This helps admins detect timeline issues before PostgreSQL startup fails
         local local_timeline=""
-        if command -v pg_controldata >/dev/null 2>&1; then
+        if pg_tool_available pg_controldata; then
             local_timeline=$(local_effective_timeline)
         fi
 
@@ -3885,8 +3755,19 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
     snapshot_pg_logs "$log_snapshot"
     : > "$start_log"
     chown "${OCF_RESKEY_pguser}" "$start_log" 2>/dev/null
-    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t 60 start" >/dev/null 2>&1
+    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t 60 start" >"${start_log}.pg_ctl" 2>&1
     rc=$?
+    if [ $rc -ne 0 ]; then
+        # pg_ctl's own errors (before the server writes to the start log)
+        ocf_log err "pg_ctl start failed (rc=${rc}): $(grep -v '^waiting for server' "${start_log}.pg_ctl" | tail -n 3 | tr '\n' ' ')"
+        # pgtwin 1.6.5-1.8.5 container mode mounted PGDATA with relabel=private:
+        # under SELinux the host's PostgreSQL may no longer read it
+        if grep -q "Permission denied" "${start_log}.pg_ctl" 2>/dev/null && \
+           ls -dZ "${PGDATA}" 2>/dev/null | grep -q container_file_t; then
+            ocf_log err "${PGDATA} carries the SELinux label container_file_t (container mode of pgtwin before 1.8.6 relabeled it): restorecon -RF $(dirname "${PGDATA}")"
+        fi
+    fi
+    rm -f "${start_log}.pg_ctl"
 
     if [ $rc -ne 0 ]; then
         # A standby whose required WAL no longer exists on the primary
@@ -4560,7 +4441,7 @@ check_timeline_divergence() {
     local local_checkpoint_lsn=""
     local local_timeline=""
 
-    if command -v pg_controldata >/dev/null 2>&1; then
+    if pg_tool_available pg_controldata; then
         local_checkpoint_lsn=$(run_as_pguser pg_controldata "${PGDATA}" 2>/dev/null | grep "Latest checkpoint location:" | awk '{print $NF}')
         local_timeline=$(run_as_pguser pg_controldata "${PGDATA}" 2>/dev/null | grep "Latest checkpoint's TimeLineID:" | awk '{print $NF}')
     fi
@@ -4980,7 +4861,7 @@ recover_standby() {
     # Try pg_rewind first (unless the caller knows it cannot help)
     if [ "$mode" = "basebackup-only" ]; then
         ocf_log info "Skipping pg_rewind, going straight to full basebackup"
-    elif [ -x "${PG_REWIND}" ]; then
+    elif pg_tool_available "${PG_REWIND}"; then
         ocf_log info "Attempting pg_rewind"
 
         # Ensure .pgpass is in standard location
@@ -5177,7 +5058,7 @@ start_async_basebackup() {
 
     # Get local PostgreSQL binary major version
     local local_version_output="${state_dir}/.pgtwin_local_version.$$"
-    ${PGCTL} --version > "${local_version_output}" 2>&1
+    run_as_pguser "${PGCTL}" --version > "${local_version_output}" 2>&1
     local local_version_full
     read local_version_full < "${local_version_output}" 2>/dev/null || local_version_full=""
     rm -f "${local_version_output}"
@@ -5282,6 +5163,16 @@ EOF
     # Get UID/GID for background process (run_as_pguser function won't be available in subshell)
     local pguid=$(id -u "${OCF_RESKEY_pguser}")
     local pggid=$(id -g "${OCF_RESKEY_pguser}")
+    # The command prefix that runs pg_basebackup as that user: setpriv on the
+    # host, podman exec in container mode (the container must run already)
+    local as_pguser="setpriv --reuid=${pguid} --regid=${pggid} --clear-groups"
+    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+        pgtwin_container_up || {
+            ocf_log err "Cannot start the container for pg_basebackup"
+            return 1
+        }
+        as_pguser=$(pgtwin_container_exec_prefix) || return 1
+    fi
 
     # Detect if tracing is enabled in parent shell
     local trace_enabled="false"
@@ -5311,7 +5202,7 @@ EOF
         # briefly spikes I/O on the primary during the forced checkpoint,
         # an acceptable tradeoff here since this only runs when a standby
         # is (re)joining, not on every monitor cycle.
-        setpriv --reuid=${pguid} --regid=${pggid} --clear-groups env PGSSLMODE=prefer ${REMOTE_PGENV} ${PG_BASEBACKUP} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -D ${PGDATA} -X stream -P -R -c fast -S ${OCF_RESKEY_slot_name} --progress
+        ${as_pguser} env PGSSLMODE=prefer ${REMOTE_PGENV} ${PG_BASEBACKUP} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -D ${PGDATA} -X stream -P -R -c fast -S ${OCF_RESKEY_slot_name} --progress
         basebackup_rc=\$?
         echo \${basebackup_rc} > '${rc_file}'
 
@@ -5556,9 +5447,12 @@ pgsql_notify() {
 }
 
 pgsql_validate() {
-    # Check binaries
-    check_binary "${PGCTL}"
-    check_binary "${PSQL}"
+    # Check binaries (container mode: they are in the image, checked when the
+    # container is created)
+    if [ "${OCF_RESKEY_container_mode}" != "true" ] && [ "${OCF_RESKEY_container_mode}" != "yes" ]; then
+        check_binary "${PGCTL}"
+        check_binary "${PSQL}"
+    fi
 
     pair_config_valid || return $OCF_ERR_CONFIGURED
     conn_require_auth_valid || return $OCF_ERR_CONFIGURED
@@ -5619,15 +5513,26 @@ pgsql_validate() {
     if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
         # The container library is only loaded from OCF_FUNCTIONS_DIR (1.8.6:
         # no more /tmp fallback)
-        if ! type pgtwin_container_exec >/dev/null 2>&1; then
+        if ! type pgtwin_container_exec_as_pguser >/dev/null 2>&1; then
             ocf_log err "Container mode enabled but ${OCF_FUNCTIONS_DIR}/pgtwin-container-lib.sh is missing (part of the pgtwin package; pgtwin no longer loads it from /tmp)"
             return $OCF_ERR_INSTALLED
         fi
 
-        # Check if container runtime is available
-        if ! command -v podman >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
-            ocf_log err "Container mode enabled but no container runtime found. Install podman or docker."
+        # Podman only: the container runs as the host's PostgreSQL user
+        # through --passwd-entry/--group-entry
+        if ! command -v podman >/dev/null 2>&1; then
+            ocf_log err "Container mode enabled but podman is not installed"
             return $OCF_ERR_INSTALLED
+        fi
+        if ! command -v nsenter >/dev/null 2>&1; then
+            ocf_log err "Container mode needs nsenter (util-linux)"
+            return $OCF_ERR_INSTALLED
+        fi
+        # The data directory's major version must be known before the
+        # container exists (validate_pg_version)
+        if [ -z "${OCF_RESKEY_pg_major_version}" ] || [ "${OCF_RESKEY_pg_major_version}" = "auto" ]; then
+            ocf_log err "Container mode needs pg_major_version (the PostgreSQL major version of the data directory and the image)"
+            return $OCF_ERR_CONFIGURED
         fi
 
         # Validate pg_major_version format if specified
@@ -5652,13 +5557,7 @@ pgsql_validate() {
             fi
         fi
 
-        # If both pg_major_version and container_image are set, warn about priority
-        if [ -n "${OCF_RESKEY_pg_major_version}" ] && [ "${OCF_RESKEY_pg_major_version}" != "auto" ] && \
-           [ -n "${OCF_RESKEY_container_image}" ] && [ "${OCF_RESKEY_container_image}" != "auto" ]; then
-            ocf_log info "Both pg_major_version and container_image are set. Using container_image: ${OCF_RESKEY_container_image}"
-        fi
-
-        ocf_log info "Container mode validation passed. Runtime: $(command -v podman >/dev/null 2>&1 && echo podman || echo docker)"
+        ocf_log debug "Container mode validation passed"
     fi
 
     return $OCF_SUCCESS

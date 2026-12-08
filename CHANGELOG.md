@@ -1,3 +1,67 @@
+## [Unreleased]
+
+Contributed by dmkif. Container mode reviewed and tested on a two-node Pacemaker lab (openSUSE Tumbleweed,
+SELinux enforcing, Podman, PostgreSQL 18 image, host user UID 477, image user UID 999).
+
+### Fixed
+- **Container mode did not work since 1.6.7.** Since `run_as_pguser` moved to `setpriv` (1.6.7), the agent
+  started PostgreSQL on the host with the host's binaries, while the monitor looked for the PID in the
+  container's PID namespace: the monitor reported "not running" for a running primary. The container wrappers
+  in the agent (`pg_ctl_wrapper`, `container_exec_as_postgres`, ...) were no longer called. `run_as_pguser` now
+  runs the command in the container in container mode; the agent's own container functions are removed.
+- **`pgtwin_fix_container_user_id()` ended the agent with exit code 127** (`CONTAINER_CMD`, `CONTAINER_NAME`,
+  `POSTGRES_UID`, `log_info` undefined, from `container-mode-primary-init.sh`; `exec ""` exits bash). The start
+  failed and the fail-count went to INFINITY. The function is removed: Podman maps the user itself
+  (`--user <uid>:<gid>`, `--passwd-entry`, `--group-entry`), without changing `/etc/passwd` in the container and
+  without a restart.
+- **`:Z` relabelled PGDATA to `container_file_t` under SELinux**; a later bare-metal start failed with
+  "Permission denied". The container uses `--security-opt label=disable`. On failed `pg_ctl start` the agent
+  logs the last lines of the output and, for a relabelled PGDATA, the `restorecon -RF` command.
+- **Bare-metal mode was changed by the library**: the 1.8.5 package installs the library, and sourcing it
+  defined `runuser`, `pg_ctl`, `psql`, `pg_basebackup`, `pg_rewind`, `pg_controldata`, `pg_isready` and
+  `initdb` as shell functions on every node, and took the major version from the first `postgres` in `PATH`
+  instead of `pg_bindir`. Sourcing the library now only defines functions with the `pgtwin_` prefix; the
+  version check uses `pg_bindir`.
+- `pg_major_version` was required even with `container_image` (validate stopped the clone on all nodes),
+  contrary to the documentation. It is now documented as required in container mode (the data directory and
+  the image must match; the agent checks the image's `postgres --version` at start).
+- The default image `.../postgres:17.6-158.5` no longer exists. Without `container_image` the image is
+  `registry.opensuse.org/opensuse/postgres:<pg_major_version>`. The registry tag scan (`skopeo`/`curl` on
+  every agent call with `container_image=auto`) is removed; it picked `-contrib` and devel tags, some without
+  an amd64 image.
+- PGDATA itself was bind-mounted; a rebuild moves PGDATA aside and creates a new directory, which the
+  container did not see. The parent directory of PGDATA is mounted instead (also holds `.pgpass`).
+- The image's `VOLUME /var/lib/pgsql/data`, entrypoint script and healthcheck interfered (`--image-volume
+  ignore`, `--entrypoint tail`, `--no-healthcheck`). Heredocs to the container need stdin (`-i`).
+- The agent required host binaries (`check_binary pg_ctl/psql`) in container mode and checked `pg_controldata`,
+  `pg_waldump` and `pg_rewind` on the host. These checks now run where the command runs.
+- Background `pg_basebackup` (rebuild) ran on the host; it now runs in the container.
+- `pgsql_start` refuses to start when a postmaster already runs on PGDATA outside of what the current
+  `container_mode` checks (e.g. `container_mode` changed while PostgreSQL ran): two postmasters on one PGDATA.
+
+### Changed
+- Container mode is **Podman only** (`--passwd-entry`, `--image-volume`); the Docker fallback is removed.
+- Commands enter the container with `nsenter` (namespaces and cgroup of the container, as the PostgreSQL user,
+  clean environment with `LC_MESSAGES=C`) instead of `podman exec`: about 20 ms instead of 0.3-0.5 s per command.
+  One monitor sends about ten commands; on the 1-vCPU lab nodes a monitor took 7.5 s with `podman exec` and 2.1 s
+  with `nsenter` (bare metal: 2.6 s). Processes started this way (postmaster) are in the container's cgroup.
+- The container is created again when its settings or the image ID change (label `pgtwin.spec`, a hash of the
+  create arguments and the image ID), but only while PostgreSQL does not run in it.
+- `container-mode-primary-init.sh`: same container settings as the agent (no relabelling, passwd entry for
+  initdb, parent directory mounted, `/run/postgresql`), takes `PGUSER`, `PGDATA`, `PGPORT`,
+  `REPLICATION_PASSWORD`, `NODE1_IP`, `NODE2_IP`, `PG_IMAGE` from the environment as the QUICKSTART shows (they
+  were ignored), no `pgcontainer` user (`useradd` with a taken UID aborted the script), no file in `/tmp`.
+
+### Documentation
+- QUICKSTART 2.6.2 rewritten (how it works, requirements, pull in advance, extensions in the image,
+  `restorecon -RF` after 1.6.5-1.8.5 container mode on SELinux, change `container_mode` only while stopped);
+  parameter table, Appendix A and the multi-instance UID mapping updated. PGTWIN_CONCEPTS 2.2.7 updated.
+
+### Tests
+- `test/test-container-lib.sh` (17 checks, stubbed Podman): bare-metal sourcing defines no wrappers, version
+  from `pg_bindir`, create arguments, spec label, `nsenter` call, retry after a stopped container.
+  Against the 1.8.6 library the bare-metal checks fail.
+
 ## [1.8.6] - 2026-12-08
 
 Release notes: `releasenotes/RELEASE_v1.8.6.md`. Reported by dmkif.

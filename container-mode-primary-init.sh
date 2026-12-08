@@ -3,20 +3,28 @@
 # Container Mode Primary Node Initialization
 # Performs all Part 1 setup steps via temporary container
 #
-# Usage: sudo ./container-mode-primary-init.sh
+# Usage: sudo [PGUSER=postgres] [PGDATA=/var/lib/pgsql/data] [PGPORT=5432] \
+#             [REPLICATION_PASSWORD=...] [NODE1_IP=...] [NODE2_IP=...] [PG_IMAGE=...] \
+#             ./container-mode-primary-init.sh
+#
+# The temporary container uses the same settings as the agent's container
+# (pgtwin-container-lib.sh): it runs as the host user PGUSER, so the files keep
+# their host ownership and the agent can take over PGDATA as it is.
 #
 
 set -e
 
 # Configuration
-PG_IMAGE="registry.opensuse.org/devel/bci/tumbleweed/containerfile/opensuse/postgres:17"
-PGDATA="/var/lib/pgsql/data"
+PG_IMAGE="${PG_IMAGE:-registry.opensuse.org/opensuse/postgres:17}"
+PGUSER="${PGUSER:-postgres}"     # must match the pguser parameter of the resource
+PGDATA="${PGDATA:-/var/lib/pgsql/data}"
+PGPORT="${PGPORT:-5432}"
+STATE_DIR=$(dirname "$PGDATA")    # mounted into the container, holds .pgpass
 CONTAINER_NAME="postgres-init-temp"
-CONTAINER_USER="pgcontainer"     # User for container mode (will match postgres UID)
 REPLICATION_USER="replicator"
-REPLICATION_PASSWORD="changeme"  # CHANGE THIS!
-NODE1_IP="192.168.122.60"        # CHANGE THIS!
-NODE2_IP="192.168.122.120"       # CHANGE THIS!
+REPLICATION_PASSWORD="${REPLICATION_PASSWORD:-changeme}"  # CHANGE THIS!
+NODE1_IP="${NODE1_IP:-192.168.122.60}"                    # CHANGE THIS!
+NODE2_IP="${NODE2_IP:-192.168.122.120}"                   # CHANGE THIS!
 
 # Colors for output
 RED='\033[0;31m'
@@ -40,40 +48,22 @@ log_error() {
 check_prerequisites() {
     log_info "Checking prerequisites..."
 
-    # Check if postgres user exists (for bare-metal compatibility)
-    if ! id postgres >/dev/null 2>&1; then
-        log_warn "postgres user does not exist - creating it"
-        groupadd -r postgres
-        useradd -r -g postgres -d /var/lib/pgsql -s /bin/bash -c "PostgreSQL Server" postgres
+    if ! id "$PGUSER" >/dev/null 2>&1; then
+        log_warn "User $PGUSER does not exist - creating it"
+        groupadd -r "$PGUSER"
+        useradd -r -g "$PGUSER" -d "$STATE_DIR" -s /bin/bash -c "PostgreSQL Server" "$PGUSER"
     fi
 
-    POSTGRES_UID=$(id -u postgres)
-    POSTGRES_GID=$(id -g postgres)
-    log_info "postgres user found: UID=${POSTGRES_UID} GID=${POSTGRES_GID}"
-
-    # Check if container user exists, create with SAME UID as postgres
-    if ! id "$CONTAINER_USER" >/dev/null 2>&1; then
-        log_info "Creating container user '$CONTAINER_USER' with UID=${POSTGRES_UID}"
-        groupadd -g "$POSTGRES_GID" "$CONTAINER_USER" 2>/dev/null || true
-        useradd -u "$POSTGRES_UID" -g "$POSTGRES_GID" -d /var/lib/pgsql -s /bin/bash -c "PostgreSQL Container" "$CONTAINER_USER"
-    else
-        # Verify container user has same UID as postgres
-        CONTAINER_UID=$(id -u "$CONTAINER_USER")
-        if [ "$CONTAINER_UID" -ne "$POSTGRES_UID" ]; then
-            log_error "Container user '$CONTAINER_USER' has wrong UID: ${CONTAINER_UID} (expected ${POSTGRES_UID})"
-            log_error "Remove and recreate: sudo userdel $CONTAINER_USER"
-            exit 1
-        fi
-    fi
-    log_info "Container user '$CONTAINER_USER': UID=${POSTGRES_UID} GID=${POSTGRES_GID}"
+    POSTGRES_UID=$(id -u "$PGUSER")
+    POSTGRES_GID=$(id -g "$PGUSER")
+    log_info "User $PGUSER: UID=${POSTGRES_UID} GID=${POSTGRES_GID}"
 
     # Check container runtime
+    # Podman only: --passwd-entry and --image-volume are Podman options
     if command -v podman >/dev/null 2>&1; then
         CONTAINER_CMD="podman"
-    elif command -v docker >/dev/null 2>&1; then
-        CONTAINER_CMD="docker"
     else
-        log_error "Neither podman nor docker found"
+        log_error "podman not found"
         exit 1
     fi
     log_info "Container runtime: ${CONTAINER_CMD}"
@@ -83,14 +73,14 @@ check_prerequisites() {
     if [ ! -d "$PGDATA_PARENT" ]; then
         log_info "Creating parent directory: $PGDATA_PARENT"
         mkdir -p "$PGDATA_PARENT"
-        chown postgres:postgres "$PGDATA_PARENT"
+        chown "${POSTGRES_UID}:${POSTGRES_GID}" "$PGDATA_PARENT"
         chmod 755 "$PGDATA_PARENT"
     else
         # Fix ownership if directory exists but has wrong owner
         CURRENT_OWNER=$(stat -c '%U' "$PGDATA_PARENT" 2>/dev/null)
-        if [ "$CURRENT_OWNER" != "postgres" ]; then
+        if [ "$CURRENT_OWNER" != "$PGUSER" ]; then
             log_warn "Fixing ownership of $PGDATA_PARENT (was: $CURRENT_OWNER)"
-            chown postgres:postgres "$PGDATA_PARENT"
+            chown "${POSTGRES_UID}:${POSTGRES_GID}" "$PGDATA_PARENT"
         fi
     fi
 
@@ -98,7 +88,7 @@ check_prerequisites() {
     if [ ! -d "$PGDATA" ]; then
         log_info "Creating PGDATA directory: $PGDATA"
         mkdir -p "$PGDATA"
-        chown postgres:postgres "$PGDATA"
+        chown "${POSTGRES_UID}:${POSTGRES_GID}" "$PGDATA"
         chmod 700 "$PGDATA"
     fi
 
@@ -115,6 +105,10 @@ check_prerequisites() {
 
 # Pull container image
 pull_image() {
+    if $CONTAINER_CMD image exists "$PG_IMAGE"; then
+        log_info "Image present: $PG_IMAGE"
+        return 0
+    fi
     log_info "Pulling PostgreSQL container image..."
     $CONTAINER_CMD pull "$PG_IMAGE"
 }
@@ -130,19 +124,35 @@ start_container() {
         $CONTAINER_CMD rm "$CONTAINER_NAME" 2>/dev/null || true
     fi
 
-    # Run container as the host's postgres/pgcontainer UID
-    # This matches file ownership and avoids permission issues
+    # Run container as the host user's UID/GID: files keep their host ownership
     log_info "Starting container with UID=${POSTGRES_UID}, GID=${POSTGRES_GID}"
 
+    # Same settings as the agent's container (pgtwin-container-lib.sh): the
+    # parent directory of PGDATA mounted without SELinux relabelling (":Z" or
+    # relabel=private would relabel the data to container_file_t, and a
+    # bare-metal PostgreSQL could no longer read it), a passwd entry for the
+    # host UID (initdb looks the user up), no image entrypoint or VOLUME.
+    local state_dir="$STATE_DIR"
+    mkdir -p "$PGDATA"
+    [ -d /run/postgresql ] || install -d -m 2775 -o "$POSTGRES_UID" -g "$POSTGRES_GID" /run/postgresql
+    chown "${POSTGRES_UID}:${POSTGRES_GID}" "$PGDATA"
+    chmod 700 "$PGDATA"
     $CONTAINER_CMD run -d \
         --name "$CONTAINER_NAME" \
         --user "${POSTGRES_UID}:${POSTGRES_GID}" \
+        --passwd-entry "${PGUSER}:*:${POSTGRES_UID}:${POSTGRES_GID}::${state_dir}:/bin/sh" \
+        --group-entry "${PGUSER}:x:${POSTGRES_GID}:" \
         --network host \
-        --mount type=bind,source=${PGDATA},destination=${PGDATA},relabel=private \
+        --init \
+        --entrypoint tail \
+        --image-volume ignore \
+        --security-opt label=disable \
+        --mount "type=bind,source=${state_dir},destination=${state_dir}" \
+        --mount "type=bind,source=/run/postgresql,destination=/run/postgresql" \
         -e PGDATA="${PGDATA}" \
-        -e HOME="/var/lib/pgsql" \
+        -e HOME="${state_dir}" \
         "$PG_IMAGE" \
-        tail -f /dev/null
+        -f /dev/null
 
     log_info "Container started successfully"
 }
@@ -164,7 +174,7 @@ initialize_database() {
 create_custom_config() {
     log_info "Creating postgresql.custom.conf..."
 
-    cat > /tmp/postgresql.custom.conf << 'CUSTOMCONF'
+    cat > "${PGDATA}/postgresql.custom.conf" << 'CUSTOMCONF'
 # HA CRITICAL SETTINGS
 restart_after_crash = off              # CRITICAL: Must be 'off' for Pacemaker
 wal_level = replica                    # REQUIRED for physical replication
@@ -207,8 +217,8 @@ log_replication_commands = on
 CUSTOMCONF
 
     # Copy to PGDATA
-    cp /tmp/postgresql.custom.conf "${PGDATA}/postgresql.custom.conf"
-    chown postgres:postgres "${PGDATA}/postgresql.custom.conf"
+    sed -i "s/^port = 5432 /port = ${PGPORT} /" "${PGDATA}/postgresql.custom.conf"
+    chown "${POSTGRES_UID}:${POSTGRES_GID}" "${PGDATA}/postgresql.custom.conf"
 
     log_info "Custom configuration created"
 }
@@ -250,7 +260,7 @@ host    postgres        ${REPLICATION_USER}      ${NODE2_IP}/32          scram-s
 host    all             all             192.168.122.0/24        scram-sha-256
 PGHBACONF
 
-    chown postgres:postgres "${PGDATA}/pg_hba.conf"
+    chown "${POSTGRES_UID}:${POSTGRES_GID}" "${PGDATA}/pg_hba.conf"
     log_info "pg_hba.conf configured"
 }
 
@@ -272,7 +282,7 @@ start_postgresql() {
     sleep 3
 
     # Verify it's running
-    if $CONTAINER_CMD exec "$CONTAINER_NAME" pg_isready -q; then
+    if $CONTAINER_CMD exec "$CONTAINER_NAME" pg_isready -q -p "$PGPORT"; then
         log_info "PostgreSQL started successfully"
     else
         log_error "PostgreSQL failed to start"
@@ -285,23 +295,23 @@ start_postgresql() {
 create_replication_user() {
     log_info "Creating replication user: ${REPLICATION_USER}..."
 
-    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U postgres -c \
+    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U "$PGUSER" -p "$PGPORT" -c \
         "CREATE USER ${REPLICATION_USER} WITH REPLICATION PASSWORD '${REPLICATION_PASSWORD}';"
 
     # Grant necessary privileges for pg_rewind
-    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U postgres -c \
+    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U "$PGUSER" -p "$PGPORT" -c \
         "GRANT pg_read_all_data TO ${REPLICATION_USER};"
 
-    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U postgres -c \
+    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U "$PGUSER" -p "$PGPORT" -c \
         "GRANT EXECUTE ON FUNCTION pg_ls_dir(text, boolean, boolean) TO ${REPLICATION_USER};"
 
-    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U postgres -c \
+    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U "$PGUSER" -p "$PGPORT" -c \
         "GRANT EXECUTE ON FUNCTION pg_stat_file(text, boolean) TO ${REPLICATION_USER};"
 
-    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U postgres -c \
+    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U "$PGUSER" -p "$PGPORT" -c \
         "GRANT EXECUTE ON FUNCTION pg_read_binary_file(text) TO ${REPLICATION_USER};"
 
-    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U postgres -c \
+    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U "$PGUSER" -p "$PGPORT" -c \
         "GRANT EXECUTE ON FUNCTION pg_read_binary_file(text, bigint, bigint, boolean) TO ${REPLICATION_USER};"
 
     log_info "Replication user created with necessary privileges"
@@ -311,7 +321,7 @@ create_replication_user() {
 create_replication_slot() {
     log_info "Creating replication slot: ha_slot..."
 
-    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U postgres -c \
+    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U "$PGUSER" -p "$PGPORT" -c \
         "SELECT pg_create_physical_replication_slot('ha_slot');"
 
     log_info "Replication slot created"
@@ -324,7 +334,7 @@ restore_sync_config() {
     mv "${PGDATA}/postgresql.custom.conf.backup" "${PGDATA}/postgresql.custom.conf"
 
     # Reload configuration
-    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U postgres -c "SELECT pg_reload_conf();"
+    $CONTAINER_CMD exec "$CONTAINER_NAME" psql -U "$PGUSER" -p "$PGPORT" -c "SELECT pg_reload_conf();"
 
     log_info "Configuration restored"
 }
@@ -352,16 +362,16 @@ cleanup_container() {
 create_pgpass() {
     log_info "Creating .pgpass file..."
 
-    PGPASS_FILE="/var/lib/pgsql/.pgpass"
+    PGPASS_FILE="${STATE_DIR}/.pgpass"
 
     cat > "$PGPASS_FILE" << PGPASSEOF
 # Replication credentials for cluster
 # Format: hostname:port:database:username:password
-*:5432:replication:${REPLICATION_USER}:${REPLICATION_PASSWORD}
-*:5432:postgres:${REPLICATION_USER}:${REPLICATION_PASSWORD}
+*:${PGPORT}:replication:${REPLICATION_USER}:${REPLICATION_PASSWORD}
+*:${PGPORT}:postgres:${REPLICATION_USER}:${REPLICATION_PASSWORD}
 PGPASSEOF
 
-    chown postgres:postgres "$PGPASS_FILE"
+    chown "${POSTGRES_UID}:${POSTGRES_GID}" "$PGPASS_FILE"
     chmod 600 "$PGPASS_FILE"
 
     log_info ".pgpass file created"
@@ -376,24 +386,23 @@ print_summary() {
     echo ""
     echo "Configuration Summary:"
     echo "  • PGDATA: ${PGDATA}"
-    echo "  • Container User: ${CONTAINER_USER} (UID=${POSTGRES_UID})"
+    echo "  • User: ${PGUSER} (UID=${POSTGRES_UID})"
     echo "  • Replication User: ${REPLICATION_USER}"
     echo "  • Replication Slot: ha_slot"
-    echo "  • PostgreSQL Port: 5432"
+    echo "  • PostgreSQL Port: ${PGPORT}"
     echo ""
     echo "Next Steps:"
     echo "  1. Copy .pgpass file to standby node:"
-    echo "     scp /var/lib/pgsql/.pgpass root@node2:/var/lib/pgsql/"
+    echo "     scp ${STATE_DIR}/.pgpass root@node2:${STATE_DIR}/"
     echo ""
     echo "  2. On standby node (container mode):"
-    echo "     • Create postgres user: useradd -r -g postgres postgres"
-    echo "     • Create pgcontainer user: useradd -u ${POSTGRES_UID} -g postgres pgcontainer"
-    echo "     • Create /var/lib/pgsql/data directory owned by postgres"
+    echo "     • Create user ${PGUSER} with UID ${POSTGRES_UID} and GID ${POSTGRES_GID}"
+    echo "     • Create ${PGDATA} owned by ${PGUSER} (mode 700)"
     echo "     • Ensure .pgpass file has correct permissions (600)"
     echo ""
     echo "  3. Configure Pacemaker cluster (Part 2 of QUICKSTART)"
     echo "     • Use container_mode=\"true\" parameter"
-    echo "     • Use pguser=\"${CONTAINER_USER}\" parameter  ← IMPORTANT!"
+    echo "     • Use pguser=\"${PGUSER}\", pgport=\"${PGPORT}\", pgpassfile=\"${PGPASS_FILE}\""
     echo "     • The standby will auto-initialize on first start"
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -411,8 +420,12 @@ main() {
     log_warn "  - REPLICATION_PASSWORD"
     log_warn "  - NODE1_IP and NODE2_IP"
     echo ""
-    read -p "Continue with initialization? (y/N) " -n 1 -r
-    echo
+    if [ "${ASSUME_YES:-}" = 1 ]; then
+        REPLY=y
+    else
+        read -p "Continue with initialization? (y/N) " -n 1 -r
+        echo
+    fi
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
         log_info "Aborted by user"
         exit 0
