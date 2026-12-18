@@ -1064,6 +1064,112 @@ handover_complete() {
     return 0
 }
 
+# Tickle ACKs after a planned switchover. Pacemaker stops the VIP before the
+# demote, so the FIN/RST that PostgreSQL sends to its clients at the stop leaves
+# from an address the node no longer has and is lost. A client with a request in
+# flight then waits on TCP retransmission backoff (lab: +6.5 s, past the 10 s
+# lease deadline of k3s/kine) instead of reconnecting. The demote records the
+# client connections of the VIP (ss) as a private attrd attribute; once the VIP
+# is up on the new primary, tickle_tcp (resource-agents, the tool behind
+# portblock's tickle_dir) sends each of them an ACK from the VIP. The client
+# answers with a challenge ACK, the new primary has no socket for it and resets
+# it, so the client sees the connection fail at once and reconnects.
+# Best effort: without the VIP parameter, an IPv4 VIP, ss, ip or tickle_tcp
+# nothing is recorded or sent and clients fall back to TCP retransmission.
+tickle_attr() { echo "pgtwin-tickle-${OCF_RESOURCE_INSTANCE%%:*}"; }
+TICKLE_MAX=500
+
+# Print the path of tickle_tcp (empty if none)
+tickle_tcp_bin() {
+    local p
+    for p in "${HA_BIN}/tickle_tcp" /usr/lib64/heartbeat/tickle_tcp /usr/lib/heartbeat/tickle_tcp /usr/libexec/heartbeat/tickle_tcp; do
+        [ -x "$p" ] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+
+# True if this node can record or send tickles
+tickle_usable() {
+    case "${OCF_RESKEY_vip}" in ""|*[!0-9.]*) return 1 ;; esac
+    command -v ss >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && \
+        command -v attrd_updater >/dev/null 2>&1 && [ -n "$(tickle_tcp_bin)" ]
+}
+
+# Print the client address (ip:port) of every established connection to the VIP
+tickle_connections() {
+    ss -Htn state established src "${OCF_RESKEY_vip}:${OCF_RESKEY_pgport}" 2>/dev/null | \
+        awk '{ a = $NF; if (a ~ /^[0-9.]+:[0-9]+$/) print a }' | head -n "$TICKLE_MAX"
+}
+
+# Demote, while PostgreSQL still runs: record "<time>,<ip:port>,..." for the
+# next primary, or remove an older record if there is no client
+tickle_record() {
+    local list n
+    tickle_usable || return 0
+    list=$(tickle_connections | tr '\n' ',')
+    list=${list%,}
+    if [ -z "$list" ]; then
+        attrd_updater -p -n "$(tickle_attr)" -D >/dev/null 2>&1
+        return 0
+    fi
+    n=$(echo "$list" | tr ',' '\n' | wc -l)
+    if attrd_updater -p -n "$(tickle_attr)" -U "$(date +%s),${list}" >/dev/null 2>&1; then
+        ocf_log info "tickle: recorded ${n} client connection(s) of the VIP ${OCF_RESKEY_vip} for the next primary"
+    fi
+    return 0
+}
+
+# Print the client list of a tickle record ("<time>,<ip:port>,...") one per
+# line; returns 1 if the record is malformed or older than HANDOVER_MAX_AGE
+tickle_list_from_record() {
+    local rec=$1 at age
+    at=${rec%%,*}
+    case "$at" in ""|*[!0-9]*) return 1 ;; esac
+    [ "$rec" != "$at" ] || return 1
+    age=$(( $(date +%s) - at ))
+    [ "$age" -le "$HANDOVER_MAX_AGE" ] && [ "$age" -ge -30 ] || return 1
+    echo "${rec#*,}" | tr ',' '\n' | grep -E '^[0-9.]+:[0-9]+$' | head -n "$TICKLE_MAX"
+}
+
+# Promote: if the peer recorded client connections at its demote, wait in the
+# background until the VIP is up on this node (Pacemaker starts it after the
+# promote), then tickle them for 3 s and remove the record
+tickle_after_promote() {
+    local peer rec list bin
+    tickle_usable || return 0
+    peer=$(pgtwin_peer)
+    [ -n "$peer" ] || return 0
+    rec=$(attrd_updater -Q -n "$(tickle_attr)" -N "$peer" 2>/dev/null | sed -n 's/.* value="\([^"]*\)".*/\1/p' | head -1)
+    [ -n "$rec" ] || return 0
+    list=$(tickle_list_from_record "$rec") || return 0
+    [ -n "$list" ] || return 0
+    bin=$(tickle_tcp_bin)
+    (
+        i=0
+        while [ $i -lt 600 ]; do
+            ip -4 -o addr show 2>/dev/null | grep -q " ${OCF_RESKEY_vip}/" && break
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ $i -lt 600 ]; then
+            # Rounds after the VIP start: IPaddr2 sends its gratuitous ARP in
+            # the background, and until it arrives the client's challenge ACK
+            # goes to the old node's MAC address and is lost there (lab: ARP
+            # 0.1 s after the address). An ACK to a connection the client has
+            # already closed is harmless.
+            for d in 0.5 1 1.5; do
+                sleep $d
+                echo "$list" | sed "s|^|${OCF_RESKEY_vip}:${OCF_RESKEY_pgport} |" | "$bin" -n 1
+            done
+            ocf_log info "tickle: sent tickle ACKs to $(echo "$list" | wc -l) client connection(s) of ${peer} after the VIP ${OCF_RESKEY_vip} came up"
+        else
+            ocf_log info "tickle: the VIP ${OCF_RESKEY_vip} did not come up on this node within 60 s, no tickle ACKs sent"
+        fi
+        attrd_updater -p -n "$(tickle_attr)" -N "$peer" -D >/dev/null 2>&1
+    ) </dev/null >/dev/null 2>&1 &
+    return 0
+}
+
 # Pre-demote notification: is this node stopped in the same transition (node
 # standby, resource stop)? Then the demote does not start the standby, which the
 # stop would end right away.
@@ -4687,6 +4793,8 @@ pgsql_promote() {
             # record stays valid: the peer wrote nothing after it)
             handover_clear_own
             crm_attribute -N "$(get_cluster_node_name)" -n "$(alone_override_attr)" -l reboot -D >/dev/null 2>&1
+            # Clients of the old primary: reset them once the VIP is up here
+            tickle_after_promote
 
             # Relative promotion score: this node now wins against a stale
             # primary that shows up after a stall or partition. Not after a
@@ -4917,6 +5025,10 @@ pgsql_demote() {
     fi
 
     ocf_log info "Will demote to standby replicating from ${primary_host} as user '${rep_user}'"
+
+    # Switchover: record the client connections of the VIP for the next primary
+    # (tickle_record), while PostgreSQL still holds them
+    [ "$peer_streaming" = "true" ] && tickle_record
 
     # Stop PostgreSQL
     pgsql_stop

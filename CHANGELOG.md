@@ -23,7 +23,21 @@
     the primary, the configuration check and the cold-start ranking (all checked before, no primary runs).
   - `snapshot_pg_logs` ran one `stat` per log file (seconds with a thousand rotated files): one `find`.
   - Node name, PostgreSQL user ids and the Pacemaker node list are looked up once per agent run.
-- New unit test `test/test-handover.sh`.
+- **Clients of the old primary reconnect at once after a planned switchover (tickle ACKs).** Pacemaker stops the
+  VIP before the demote, so the FIN/RST that PostgreSQL sends to its clients at the stop leaves from an address
+  the node no longer has and is lost. A pooled client with a request in flight then waited on TCP retransmission
+  backoff (lab: 6 of 10 moves 14.5-14.8 s, although the new primary was writable after about 8 s). The demote
+  now records the client connections of the VIP (`ss`) in the private attrd attribute `pgtwin-tickle-<resource>`;
+  once the VIP is up on the new primary, `tickle_tcp` (resource-agents) sends each of them an ACK from the VIP,
+  the client answers with a challenge ACK, the new primary resets it and the client reconnects. Best effort:
+  needs the `vip` parameter (IPv4), `ss`, `ip` and `tickle_tcp`; otherwise clients fall back to TCP
+  retransmission as before. New dependency `iproute2`.
+  Known issue: `tickle_tcp` of resource-agents 4.18.0 built with LTO (openSUSE) sends every packet with a wrong
+  TCP checksum (strict-aliasing bug in `uint16_checksum()`); clients drop them and the tickle has no effect,
+  the same as for `portblock`'s tickle. Fix: ClusterLabs/resource-agents PR #2238. Lab with that fix, one
+  pooled connection: move 6.7-7.2 s in 8 of 8 runs (gap equals the time until the new primary is writable),
+  standby 6.0-11.7 s in 4 runs, 0 acknowledged rows lost.
+- New unit tests `test/test-handover.sh` and `test/test-tickle.sh`.
 
 ## [1.8.7] - 2026-12-08
 
