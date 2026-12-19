@@ -1,3 +1,18 @@
+## [Unreleased]
+
+### Added
+- **A former primary keeps what it wrote after a split brain (`preserve_diverged`, default `true`).** Two nodes
+  cannot tell a dead peer from a cut connection. If every link between them fails while both keep running, both
+  may commit; when they meet again pg_rewind (or the pg_basebackup fallback) silently dropped the commits of the
+  former primary after the timelines split. Now `recover_standby` first asks `pg_rewind --dry-run` where the
+  timelines split and counts the COMMIT records this node wrote after that point (`pg_waldump`). If there are
+  any (or the split point cannot be determined), it logs `SPLIT BRAIN: ... committed N transaction(s)`, sets the
+  permanent node attribute `pgtwin-diverged-commits` and copies the data directory to
+  `PGDATA.diverged.<timestamp>` (as the PostgreSQL user; one copy per data state, never removed by the agent;
+  without enough space only `pg_wal`). The copy can be started on its own to recover the rows. A clean switchover
+  (nothing written after the split, or only the shutdown checkpoint) keeps nothing. This does not prevent a split
+  brain, it makes it visible and recoverable. Test: `test/test-preserve-diverged.sh`.
+
 ## [1.8.7] - 2026-12-08
 
 Release notes: `releasenotes/RELEASE_v1.8.7.md`. Container mode contributed by dmkif (PR #21).
