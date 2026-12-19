@@ -5041,8 +5041,8 @@ EOF
 lsn_num() { echo $(( (16#${1%%/*} << 32) | 16#${1##*/} )); }
 
 # preserve_diverged <primary_host> <rep_user> <pgpass_file>
-# Called on a former primary before pg_rewind or pg_basebackup replaces its
-# data. Only a node that acknowledged commits without its standby (local
+# Called at the start of recover_standby (pg_rewind or pg_basebackup), in
+# every cluster state. Only a node that acknowledged commits without its standby (local
 # record, see record_alone_start) can lose acknowledged commits; a node that
 # crashed or froze while synchronous acknowledged nothing alone, its WAL after
 # the split holds only unacknowledged commits. If it committed after both the
@@ -5199,6 +5199,14 @@ recover_standby() {
     # standby fails forever with "record with incorrect prev-link" at that LSN
     # (dmkif, TC15 on 1.8.0). A standby has written no WAL of its own, so there
     # is nothing to rewind: rebuild it.
+    # A node that acknowledged commits without its standby (local record):
+    # keep what it wrote after the split before pg_rewind or pg_basebackup
+    # drops it. Decided by the record, not by the cluster state: a former
+    # primary may already have been started as a standby (lab 2026-12-20).
+    if [ -s "$(alone_record_file)" ] && ensure_pgpass; then
+        preserve_diverged "${primary_host}" "${rep_user}" "$PGPASS_FILE"
+    fi
+
     REWIND_NOOP=0
     if [ "$mode" != "basebackup-only" ] && [ "$(local_cluster_state)" = "in archive recovery" ]; then
         ocf_log warn "Data directory was not shut down cleanly while in recovery (crashed standby): pg_rewind would end its recovery and fork the timeline, rebuilding with pg_basebackup instead"
@@ -5208,10 +5216,6 @@ recover_standby() {
     # Try pg_rewind first (unless the caller knows it cannot help)
     if [ "$mode" = "basebackup-only" ]; then
         ocf_log info "Skipping pg_rewind, going straight to full basebackup"
-        case "$(local_cluster_state)" in
-            "in production"|"shutting down"|"shut down")
-                ensure_pgpass && preserve_diverged "${primary_host}" "${rep_user}" "$PGPASS_FILE" ;;
-        esac
     elif pg_tool_available "${PG_REWIND}"; then
         ocf_log info "Attempting pg_rewind"
 
@@ -5251,14 +5255,6 @@ recover_standby() {
                             mv -T "${PGDATA}/${sig}" "${signal_dir}/.pgtwin_rewind_${sig}" && moved_signals="${moved_signals} ${sig}"
                         fi
                     done
-                    ;;
-            esac
-            # A former primary (a standby stops as "shut down in recovery"):
-            # keep what it wrote after the split before pg_rewind (or the
-            # basebackup fallback) drops it
-            case "$target_state" in
-                "in production"|"shutting down"|"shut down")
-                    preserve_diverged "${primary_host}" "${rep_user}" "${pgpass_file}"
                     ;;
             esac
 
