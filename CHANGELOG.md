@@ -1,17 +1,26 @@
 ## [Unreleased]
 
 ### Added
-- **A former primary keeps what it wrote after a split brain (`preserve_diverged`, default `true`).** Two nodes
-  cannot tell a dead peer from a cut connection. If every link between them fails while both keep running, both
-  may commit; when they meet again pg_rewind (or the pg_basebackup fallback) silently dropped the commits of the
-  former primary after the timelines split. Now `recover_standby` first asks `pg_rewind --dry-run` where the
-  timelines split and counts the COMMIT records this node wrote after that point (`pg_waldump`). If there are
-  any (or the split point cannot be determined), it logs `SPLIT BRAIN: ... committed N transaction(s)`, sets the
-  permanent node attribute `pgtwin-diverged-commits` and copies the data directory to
-  `PGDATA.diverged.<timestamp>` (as the PostgreSQL user; one copy per data state, never removed by the agent;
-  without enough space only `pg_wal`). The copy can be started on its own to recover the rows. A clean switchover
-  (nothing written after the split, or only the shutdown checkpoint) keeps nothing. This does not prevent a split
-  brain, it makes it visible and recoverable. Test: `test/test-preserve-diverged.sh`.
+- **A former primary keeps what it acknowledged alone after a split brain (`preserve_diverged`, default `true`).**
+  Two nodes cannot tell a dead peer from a cut connection. If every link between them fails while both keep
+  running, both may acknowledge commits; when they meet again pg_rewind (or the pg_basebackup fallback) silently
+  dropped the former primary's commits after the timelines split.
+  - Before a primary acknowledges commits without its standby (`mark_peer_unsynced`, all three paths to async) it
+    writes time, timeline and WAL position to `/var/lib/pgtwin/<resource>.alone` (root only); if it cannot, it
+    stays synchronous. The record goes where the CIB marker goes (peer in sync again, clean stop), and also when
+    the peer streams as synchronous standby (the CIB marker may be lost in a partition).
+  - Only a former primary with that record is checked: a node that crashed or froze while synchronous never
+    acknowledged anything alone (no false alarm after a crash under load or with autovacuum running).
+  - `recover_standby` asks `pg_rewind --dry-run` for the split point and counts the COMMIT records after the later
+    of split point and record, on the record's timeline (also a standby that promoted during the split and lost).
+  - If there are any: `SPLIT BRAIN` in the log, permanent node attribute `pgtwin-diverged-commits`, copy of the data
+    directory to `PGDATA.diverged.<timestamp>` (as the PostgreSQL user, under `.partial` until complete, one copy
+    per data state). Above `preserve_diverged_limit_mb` (default 4096, the copy runs inside the start operation) or
+    with less than twice the size free, only the WAL from the start point on is kept.
+  - **Disk usage:** the agent never removes copies. They hold all data outside every backup and deletion rule
+    (GDPR); remove them once recovered and clear the attribute
+    (`crm_attribute -N <node> -n pgtwin-diverged-commits -l forever -D`). Older copies are reported.
+  - Tests: `test/test-preserve-diverged.sh` (15 checks).
 
 ## [1.8.7] - 2026-12-08
 
