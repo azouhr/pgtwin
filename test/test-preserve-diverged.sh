@@ -69,11 +69,11 @@ preserve_diverged host rep /pgpass; check "record, no rewind required: nothing k
 fresh "1797683000 1 0/3000100"; FAKE_REWIND=$SPLIT1
 FAKE_WALDUMP='rmgr: XLOG        len (rec/tot):    114/   114, tx:          0, lsn: 0/03000148, prev 0/03000110, desc: CHECKPOINT_SHUTDOWN redo 0/3000148'
 preserve_diverged host rep /pgpass; check "record, only a shutdown checkpoint after the split: nothing kept" 0 "" no
-grep -q -- '-t 1 -s 0/3000148' "$STORE/waldump.args" && ok "counts from the later point (split after record)" || bad "start point: $(cat "$STORE/waldump.args")"
+grep -q -- '-t 1 -s 0/3000148' "$STORE/waldump.args" && ok "counts from the split point (record before it)" || bad "start point: $(cat "$STORE/waldump.args")"
 
 fresh "1797683000 1 0/3000200"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=$TWO
 preserve_diverged host rep /pgpass; check "record, 2 commits: copy kept, attribute 2" 1 2 no
-grep -q -- '-t 1 -s 0/3000200' "$STORE/waldump.args" && ok "counts from the later point (record after split)" || bad "start point: $(cat "$STORE/waldump.args")"
+grep -q -- '-t 1 -s 0/3000148' "$STORE/waldump.args" && ok "counts from the split point, not from the later record (waiting commits acknowledged by the switch)" || bad "start point: $(cat "$STORE/waldump.args")"
 [ -z "$(find "$STORE" -maxdepth 1 -name '*.partial')" ] && ok "no .partial left" || bad "a .partial is left"
 
 echo "1797683000 1 0/3000200" > "$STORE/rec.alone"
@@ -86,7 +86,7 @@ preserve_diverged host rep /pgpass; check "cut-off copy (.partial, same pg_contr
 
 fresh "1797683000 2 0/3000400"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=$TWO
 preserve_diverged host rep /pgpass; check "standby promoted to timeline 2 in the split, lost: kept" 1 2 no
-grep -q -- '-t 2 -s 0/3000400' "$STORE/waldump.args" && ok "reads the record's timeline 2" || bad "timeline: $(cat "$STORE/waldump.args")"
+grep -q -- '-t 2 -s 0/3000148' "$STORE/waldump.args" && ok "reads the record's timeline 2 from the split point" || bad "timeline: $(cat "$STORE/waldump.args")"
 
 fresh "1797683000 1 0/3000200"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=$TWO; OCF_RESKEY_preserve_diverged_limit_mb=0
 preserve_diverged host rep /pgpass; check "above the size limit: no full copy" 0 2 no
@@ -96,6 +96,7 @@ if [ -n "$w" ] && [ "$(LC_ALL=C ls "$w" | xargs)" = "000000010000000000000003 00
 
 fresh "1797683000 1 0/3000200"; FAKE_REWIND='pg_rewind: fatal: could not connect to server'; FAKE_WALDUMP=$TWO
 preserve_diverged host rep /pgpass; check "record, split point unknown: counts from the record, kept" 1 2 no
+grep -q -- '-t 1 -s 0/3000200' "$STORE/waldump.args" && ok "split point unknown: counts from the record" || bad "start point: $(cat "$STORE/waldump.args")"
 
 OCF_RESKEY_preserve_diverged=false
 fresh "1797683000 1 0/3000200"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=$TWO
