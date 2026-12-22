@@ -3327,6 +3327,14 @@ local_effective_timeline() {
     echo "$tli"
 }
 
+# SQL: the timeline a primary writes on; NULL on a node in recovery. Not
+# pg_control_checkpoint().timeline_id: that is the timeline of the last
+# checkpoint, and the first checkpoint after a promotion is spread over
+# checkpoint_completion_target x checkpoint_timeout (minutes). Until it is done
+# a new primary reports the timeline it left, a former primary took that for
+# its own timeline, skipped pg_rewind and could not stream (dmkif, 1.8.7).
+PRIMARY_TIMELINE_SQL="CASE WHEN NOT pg_is_in_recovery() THEN ('x'||substr(pg_walfile_name(pg_current_wal_lsn()),1,8))::bit(32)::int END"
+
 # Position (LSN) from which the walreceiver of this standby asks the primary
 # for WAL. Running standby: the greater of receive and replay position. After
 # the walreceiver exits, recovery first replays what is already in the local
@@ -3728,7 +3736,7 @@ pgsql_start() {
                     # standby as "diverged" and ran pg_rewind against it on every switch.
                     local other_timeline=$(run_as_pguser sh -c \
                         "${REMOTE_PGENV} ${PSQL} -h ${node_to_check} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \
-                        'SELECT timeline_id FROM pg_control_checkpoint() WHERE NOT pg_is_in_recovery()' 2>/dev/null" || echo "")
+                        \"SELECT ${PRIMARY_TIMELINE_SQL}\" 2>/dev/null" || echo "")
 
                     if [ -n "$other_timeline" ]; then
                         ocf_log info "Other node timeline: ${other_timeline} (${node_to_check})"
@@ -4105,7 +4113,7 @@ query_data_state() {
         hostopts="-h ${host} -U ${rep_user} -d postgres"
         renv="${REMOTE_PGENV}"
     fi
-    out=$(run_as_pguser sh -c "${renv} PGCONNECT_TIMEOUT=3 ${PSQL} ${hostopts} -p ${OCF_RESKEY_pgport} -Atc \"SELECT (SELECT timeline_id FROM pg_control_checkpoint()) || ' ' || CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text ELSE pg_current_wal_lsn()::text END\"" 2>/dev/null) || return 1
+    out=$(run_as_pguser sh -c "${renv} PGCONNECT_TIMEOUT=3 ${PSQL} ${hostopts} -p ${OCF_RESKEY_pgport} -Atc \"SELECT coalesce(${PRIMARY_TIMELINE_SQL}, (SELECT timeline_id FROM pg_control_checkpoint())) || ' ' || CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text ELSE pg_current_wal_lsn()::text END\"" 2>/dev/null) || return 1
     case "$out" in
         [0-9]*" "[0-9A-Fa-f]*/[0-9A-Fa-f]*) ;;
         *) return 1 ;;
@@ -4567,7 +4575,7 @@ check_timeline_divergence() {
 
     # Try to get primary's current WAL position
     local primary_current_lsn=$(run_as_pguser sh -c "${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \"SELECT pg_current_wal_lsn()\"" 2>/dev/null)
-    local primary_timeline=$(run_as_pguser sh -c "${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \"SELECT timeline_id FROM pg_control_checkpoint()\"" 2>/dev/null)
+    local primary_timeline=$(run_as_pguser sh -c "${REMOTE_PGENV} ${PSQL} -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \"SELECT ${PRIMARY_TIMELINE_SQL}\"" 2>/dev/null)
 
     if [ -z "$primary_current_lsn" ] || [ -z "$primary_timeline" ]; then
         ocf_log warn "Could not query primary for timeline/LSN, will attempt demotion and let PostgreSQL detect issues"

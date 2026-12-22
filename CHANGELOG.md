@@ -1,3 +1,14 @@
+## [Unreleased]
+
+### Fixed
+- **A former primary that came back right after a failover could skip `pg_rewind`** (dmkif, 1.8.7). It asked the
+  new primary for the timeline of its last checkpoint. The first checkpoint after a promotion is spread over
+  minutes, and until it was done the new primary reported the timeline it had left: both looked equal, the former
+  primary started as standby and failed with "new timeline forked off ... before current recovery point" until
+  the monitor gave up on it. The next start failed the same way, and Pacemaker kept the node out until
+  `failure-timeout` (5 minutes). The check at start, the check at demote and the comparison before a promotion now ask
+  for the timeline the primary writes on. Test: `test/test-peer-timeline.sh`.
+
 ## [1.8.7] - 2026-12-08
 
 Release notes: `releasenotes/RELEASE_v1.8.7.md`. Container mode contributed by dmkif (PR #21).
