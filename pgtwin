@@ -279,6 +279,8 @@ OCF_RESKEY_monitor_timeout_unpromoted_default="30"
 OCF_RESKEY_rep_mode_default="sync"
 OCF_RESKEY_node_list_default=""
 OCF_RESKEY_backup_before_basebackup_default="true"
+OCF_RESKEY_preserve_diverged_default="true"
+OCF_RESKEY_preserve_diverged_limit_mb_default="4096"
 OCF_RESKEY_basebackup_timeout_default="3600"
 OCF_RESKEY_pgpassfile_default=""
 OCF_RESKEY_replication_failure_threshold_default="5"
@@ -305,6 +307,8 @@ OCF_RESKEY_container_image_default=""
 : ${OCF_RESKEY_rep_mode=${OCF_RESKEY_rep_mode_default}}
 : ${OCF_RESKEY_node_list=${OCF_RESKEY_node_list_default}}
 : ${OCF_RESKEY_backup_before_basebackup=${OCF_RESKEY_backup_before_basebackup_default}}
+: ${OCF_RESKEY_preserve_diverged=${OCF_RESKEY_preserve_diverged_default}}
+: ${OCF_RESKEY_preserve_diverged_limit_mb=${OCF_RESKEY_preserve_diverged_limit_mb_default}}
 : ${OCF_RESKEY_basebackup_timeout=${OCF_RESKEY_basebackup_timeout_default}}
 : ${OCF_RESKEY_pgpassfile=${OCF_RESKEY_pgpassfile_default}}
 : ${OCF_RESKEY_replication_failure_threshold=${OCF_RESKEY_replication_failure_threshold_default}}
@@ -525,6 +529,48 @@ Default: true (prioritizes safety over disk space)
 </longdesc>
 <shortdesc lang="en">Backup before basebackup</shortdesc>
 <content type="boolean" default="${OCF_RESKEY_backup_before_basebackup_default}" />
+</parameter>
+
+<parameter name="preserve_diverged" unique="0">
+<longdesc lang="en">
+Whether a former primary keeps what it committed after a split brain before it
+is turned into a standby.
+
+Two nodes cannot tell a dead peer from a cut connection. If every link between
+them fails while both keep running, both may acknowledge commits; when they meet
+again pg_rewind (or pg_basebackup) throws away what the former primary wrote
+after the timelines split.
+
+Before a primary acknowledges commits without its standby it records time,
+timeline and WAL position in /var/lib/pgtwin/RESOURCE.alone (root only). Only a
+node with that record is checked: a node that crashed or froze while
+synchronous never acknowledged anything alone. The check asks pg_rewind where
+the timelines split and counts the COMMIT records written after both points
+(pg_waldump). If there are any, the agent logs SPLIT BRAIN, sets the permanent
+node attribute pgtwin-diverged-commits and copies the data directory to
+PGDATA.diverged.TIMESTAMP (first under a .partial name, renamed when complete).
+The copy can be started on its own to recover the rows.
+
+The copy is made only if the data directory is at most preserve_diverged_limit_mb
+and at least twice its size is free; otherwise only the WAL from the start point
+on is kept (PGDATA.diverged.TIMESTAMP.pg_wal, readable with pg_waldump).
+
+The agent never removes copies: they hold all data, outside every backup and
+deletion rule (GDPR). Remove them once the rows are recovered, and clear the
+attribute with: crm_attribute -N NODE -n pgtwin-diverged-commits -l forever -D
+</longdesc>
+<shortdesc lang="en">Keep diverged data before rewind</shortdesc>
+<content type="boolean" default="${OCF_RESKEY_preserve_diverged_default}" />
+</parameter>
+
+<parameter name="preserve_diverged_limit_mb" unique="0">
+<longdesc lang="en">
+Largest data directory (MB) that preserve_diverged copies. The copy runs inside
+the start operation: keep this below what the disk copies within the start
+timeout (no reflink on ext4). Above it only the WAL is kept.
+</longdesc>
+<shortdesc lang="en">Size limit for the diverged copy (MB)</shortdesc>
+<content type="integer" default="${OCF_RESKEY_preserve_diverged_limit_mb_default}" />
 </parameter>
 
 <parameter name="basebackup_timeout" unique="0">
@@ -842,6 +888,52 @@ node_unsynced_since() {
     crm_attribute -N "$1" -n "$(unsynced_attr)" -l forever -G -q 2>/dev/null
 }
 
+# Local record "this node acknowledges commits without its standby since
+# <time> <timeline> <lsn>". The CIB marker above lives on the peer and is lost
+# in a full partition (both sides write their own CIB copy, one replaces the
+# other at the rejoin); this record stays on the node that wrote alone, in a
+# directory of root only. preserve_diverged reads it after a split brain.
+PGTWIN_ROOT_STATE=/var/lib/pgtwin
+alone_record_file() { echo "${PGTWIN_ROOT_STATE}/${OCF_RESOURCE_INSTANCE%%:*}.alone"; }
+
+# record_alone_start: write the record before this primary turns asynchronous.
+# Returns 1 if it cannot: the caller keeps synchronous replication.
+record_alone_start() {
+    local f res walfile tli lsn
+    f=$(alone_record_file)
+    if ! { mkdir -p -m 700 "${PGTWIN_ROOT_STATE}" && [ -d "${PGTWIN_ROOT_STATE}" ] && [ ! -L "${PGTWIN_ROOT_STATE}" ] \
+            && [ "$(stat -c %u "${PGTWIN_ROOT_STATE}")" = 0 ]; }; then
+        ocf_log err "Cannot use ${PGTWIN_ROOT_STATE} (must be a directory of root): keeping synchronous replication"
+        return 1
+    fi
+    res=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT pg_walfile_name(l) || ' ' || l FROM pg_current_wal_lsn() l\"" 2>/dev/null)
+    walfile=${res%% *}; lsn=${res##* }
+    case "$walfile:$lsn" in
+        [0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]*:*/*) ;;
+        *) ocf_log err "Cannot read the current WAL position: keeping synchronous replication"; return 1 ;;
+    esac
+    tli=$((16#${walfile:0:8}))
+    # Already recorded on this timeline: keep the first (earlier) position
+    if [ -s "$f" ] && [ "$(pgtwin_read "$f" | awk '{print $2}')" = "$tli" ]; then
+        return 0
+    fi
+    if ! printf '%s %s %s\n' "$(date +%s)" "$tli" "$lsn" | pgtwin_write "$f"; then
+        ocf_log err "Cannot write ${f}: keeping synchronous replication"
+        return 1
+    fi
+    sync -f "$f" 2>/dev/null
+    ocf_log warn "Acknowledging commits without the standby from timeline ${tli}, WAL ${lsn} on (recorded in ${f})"
+    return 0
+}
+
+# clear_alone_record [reason]
+clear_alone_record() {
+    local f
+    f=$(alone_record_file)
+    [ -e "$f" ] || return 0
+    rm -f "$f" && ocf_log info "Removed ${f}: ${1:-the standby has every commit again}"
+}
+
 # Set the marker on the peer and wait until it is in the CIB. Returns 1 if it
 # could not be written: the caller must then keep waiting for the standby.
 mark_peer_unsynced() {
@@ -853,6 +945,7 @@ mark_peer_unsynced() {
         ocf_log err "Cannot record the standby as not in sync: the peer of this node is undetermined ($(pair_config_problem)); keeping synchronous replication"
         return 1
     fi
+    record_alone_start || return 1
     [ -n "$(node_unsynced_since "$peer")" ] && return 0
     crm_attribute -N "$peer" -n "$(unsynced_attr)" -l forever -v "$(date +%s)" >/dev/null 2>&1
     for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -897,6 +990,14 @@ clear_peer_unsynced_if_synced() {
     # cold start or lone restart (lab 2026-11-12: no candidate at all).
     clear_own_unsynced_if_peer_follows "$app"
 
+    # The local record of acknowledging alone: void once the peer streams from
+    # this node as synchronous standby (state streaming = caught up), also when
+    # the CIB marker got lost in a partition
+    if [ -e "$(alone_record_file)" ]; then
+        res=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum')\"" 2>/dev/null)
+        [ "$res" -gt 0 ] 2>/dev/null && clear_alone_record
+    fi
+
     [ -n "$(node_unsynced_since "$peer")" ] || return 0
     target_file="$(dirname "${PGDATA}")/.pgtwin_unsynced_target"
     if [ ! -s "$target_file" ]; then
@@ -916,6 +1017,7 @@ clear_peer_unsynced_if_synced() {
             done)
                 crm_attribute -N "$peer" -n "$(unsynced_attr)" -l forever -D >/dev/null 2>&1
                 rm -f "$target_file"
+                clear_alone_record
                 ocf_log info "${peer} is in sync again (flushed past ${target}): removed $(unsynced_attr), it is a promotion candidate again"
                 return 0
                 ;;
@@ -948,6 +1050,7 @@ clear_peer_unsynced_after_clean_stop() {
     if [ "$ok" = "t" ]; then
         crm_attribute -N "$peer" -n "$(unsynced_attr)" -l forever -D >/dev/null 2>&1
         rm -f "$(dirname "${PGDATA}")/.pgtwin_unsynced_target"
+        clear_alone_record
         ocf_log info "${peer} received all WAL up to this node's shutdown checkpoint ${ckpt}: removed $(unsynced_attr)"
     fi
     return 0
@@ -4934,6 +5037,142 @@ EOF
     return 0
 }
 
+# lsn_num <hi/lo>: LSN as a number
+lsn_num() { echo $(( (16#${1%%/*} << 32) | 16#${1##*/} )); }
+
+# preserve_diverged <primary_host> <rep_user> <pgpass_file>
+# Called at the start of recover_standby (pg_rewind or pg_basebackup), in
+# every cluster state. Only a node that acknowledged commits without its standby (local
+# record, see record_alone_start) can lose acknowledged commits; a node that
+# crashed or froze while synchronous acknowledged nothing alone, its WAL after
+# the split holds only unacknowledged commits. If it committed after both the
+# split and the start of acknowledging alone, keep a copy and say so. Never
+# fails the recovery.
+preserve_diverged() {
+    local primary_host="$1" rep_user="$2" pgpass_file="$3"
+    local rec rtli rlsn out slsn stli start commits=unknown dest tmp stamp need avail limit
+    local segsize per startseg f kept=0 old
+    [ "${OCF_RESKEY_preserve_diverged}" = "true" ] || return 0
+    rec=$(pgtwin_read "$(alone_record_file)" 2>/dev/null)
+    if [ -z "$rec" ]; then
+        ocf_log info "preserve_diverged: this node never acknowledged commits without its standby, nothing to keep"
+        return 0
+    fi
+    rtli=$(awk '{print $2}' <<<"$rec"); rlsn=$(awk '{print $3}' <<<"$rec")
+    case "$rtli:$rlsn" in
+        [0-9]*:[0-9A-F]*/[0-9A-F]*) ;;
+        *) ocf_log err "preserve_diverged: unreadable record $(alone_record_file) ('${rec}'), checking from the split point"; rtli=; rlsn= ;;
+    esac
+
+    out=$(run_as_pguser env PGPASSFILE="${pgpass_file}" ${PG_REWIND} --dry-run \
+        --target-pgdata="${PGDATA}" \
+        --source-server="host=${primary_host} port=${OCF_RESKEY_pgport} user=${rep_user} dbname=postgres sslmode=prefer${REMOTE_CONNINFO}" 2>&1)
+    if grep -q "no rewind required" <<<"$out"; then
+        ocf_log info "preserve_diverged: the new primary has everything this node wrote"
+        clear_alone_record "handled by preserve_diverged"
+        return 0
+    fi
+    slsn=$(sed -n 's/.*servers diverged at WAL location \([0-9A-F]*\/[0-9A-F]*\) on timeline \([0-9]*\).*/\1/p' <<<"$out" | head -1)
+    stli=$(sed -n 's/.*servers diverged at WAL location \([0-9A-F]*\/[0-9A-F]*\) on timeline \([0-9]*\).*/\2/p' <<<"$out" | head -1)
+    # Count from the split point, on the record's timeline (a standby that
+    # promoted in the split wrote on a later one). Not from the record: commits
+    # waiting for the standby when the primary turned asynchronous were
+    # written before it and acknowledged by the switch itself (lab 2026-12-20).
+    # Split point unknown: from the record, a lower bound.
+    [ -z "$rtli" ] && rtli=$stli
+    if [ -n "$slsn" ]; then start=$slsn; else start=$rlsn; fi
+    if [ -n "$start" ] && [ -n "$rtli" ] && pg_tool_available "${OCF_RESKEY_pg_bindir}/pg_waldump"; then
+        # pg_waldump stops with an error at the end of the WAL; the records
+        # before that are complete
+        commits=$(run_as_pguser "${OCF_RESKEY_pg_bindir}/pg_waldump" -p "${PGDATA}/pg_wal" -t "$rtli" -s "$start" 2>/dev/null \
+            | grep -c 'rmgr: Transaction .*desc: COMMIT')
+        if [ "$commits" = 0 ]; then
+            ocf_log info "preserve_diverged: no commits on this node after ${start} (timeline ${rtli}), nothing to keep"
+            clear_alone_record "handled by preserve_diverged"
+            return 0
+        fi
+    fi
+
+    ocf_log err "SPLIT BRAIN: this former primary acknowledged commits without its standby (since ${rlsn:-unknown}) and committed ${commits} transaction(s) after ${start:-unknown} on timeline ${rtli:-unknown} (split point ${slsn:-unknown}); the new primary does not have them"
+    crm_attribute -N "$(get_cluster_node_name)" -n pgtwin-diverged-commits -l forever -v "${commits}" >/dev/null 2>&1
+
+    # A copy cut off earlier never counts: only renamed copies are complete
+    for f in "${PGDATA}".diverged.*.partial; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        run_as_pguser rm -rf -- "$f"
+    done
+    old=0
+    for dest in "${PGDATA}".diverged.*; do
+        [ -d "$dest" ] && [ ! -L "$dest" ] || continue
+        case "$dest" in *.pg_wal) ;; *)
+            # One copy per data state: a retried recovery must not copy again
+            if cmp -s -- "${PGDATA}/global/pg_control" "${dest}/global/pg_control"; then
+                ocf_log err "SPLIT BRAIN: data directory already kept in ${dest}"
+                clear_alone_record "handled by preserve_diverged"
+                return 0
+            fi ;;
+        esac
+        old=$((old + 1))
+    done
+    [ "$old" -gt 0 ] && ocf_log warn "preserve_diverged: ${old} older cop(y/ies) in $(dirname "${PGDATA}") (${PGDATA}.diverged.*); they hold data outside every backup and deletion rule, remove them once recovered"
+
+    stamp=$(date +%Y%m%d-%H%M%S)
+    dest="${PGDATA}.diverged.${stamp}"
+    need=$(du -sk "${PGDATA}" 2>/dev/null | awk '{print $1}')
+    avail=$(df -Pk "$(dirname "${PGDATA}")" 2>/dev/null | awk 'NR==2 {print $4}')
+    limit=$(( ${OCF_RESKEY_preserve_diverged_limit_mb:-4096} * 1024 ))
+    # As the PostgreSQL user: the parent directory is that user's, root must
+    # not write through a link placed there. Free space after the copy: at
+    # least the size of the data directory again (the standby keeps growing).
+    if [ -n "$need" ] && [ -n "$avail" ] && [ "$need" -le "$limit" ] && [ "$avail" -ge $((need * 2)) ]; then
+        tmp="${dest}.partial"
+        # Flush the copy before the rename and the directory after it: the
+        # record is cleared below, so the copy must survive a crash right away.
+        if run_as_pguser cp -a --reflink=auto -- "${PGDATA}" "${tmp}" && run_as_pguser sync -f -- "${tmp}" \
+            && run_as_pguser mv -T -- "${tmp}" "${dest}" && run_as_pguser sync -- "$(dirname "${dest}")"; then
+            ocf_log err "SPLIT BRAIN: copy of the data directory kept in ${dest} (start it on its own to recover the rows; the agent never removes it)"
+            clear_alone_record "handled by preserve_diverged"
+            return 0
+        fi
+        run_as_pguser rm -rf -- "${tmp}"
+        ocf_log err "SPLIT BRAIN: copying the data directory to ${dest} failed"
+    elif [ -n "$need" ] && [ "$need" -gt "$limit" ]; then
+        ocf_log err "SPLIT BRAIN: data directory (${need} kB) above preserve_diverged_limit_mb, keeping only the WAL"
+    else
+        ocf_log err "SPLIT BRAIN: not enough space for a copy of the data directory (${need:-?} kB, ${avail:-?} kB free, twice the size needed)"
+    fi
+
+    # At least the WAL segments from the start point on (pg_waldump reads them)
+    segsize=$(run_as_pguser pg_controldata "${PGDATA}" 2>/dev/null | sed -n 's/^Bytes per WAL segment: *//p')
+    if [ -n "$start" ] && [ -n "$rtli" ] && [ "${segsize:-0}" -gt 0 ] 2>/dev/null; then
+        per=$(( 0x100000000 / segsize ))
+        startseg=$(printf '%08X%08X%08X' "$rtli" $(( $(lsn_num "$start") / segsize / per )) $(( $(lsn_num "$start") / segsize % per )))
+        tmp="${dest}.pg_wal.partial"
+        if run_as_pguser mkdir -m 700 -- "$tmp"; then
+            kept=1
+            for f in "${PGDATA}"/pg_wal/*; do
+                [ -f "$f" ] && [ ! -L "$f" ] || continue
+                case "${f##*/}" in
+                    *.history) ;;
+                    $(printf '%08X' "$rtli")????????????????)
+                        [[ ! ${f##*/} < $startseg ]] || continue ;;
+                    *) continue ;;
+                esac
+                run_as_pguser cp -a -- "$f" "$tmp/" || { kept=0; break; }
+            done
+            if [ "$kept" = 1 ] && run_as_pguser sync -f -- "$tmp" && run_as_pguser mv -T -- "$tmp" "${dest}.pg_wal" \
+                && run_as_pguser sync -- "$(dirname "${dest}")"; then
+                ocf_log err "SPLIT BRAIN: WAL from ${start} kept in ${dest}.pg_wal (pg_waldump -p ${dest}.pg_wal -t ${rtli} -s ${start})"
+                clear_alone_record "handled by preserve_diverged"
+                return 0
+            fi
+            run_as_pguser rm -rf -- "$tmp"
+        fi
+    fi
+    ocf_log err "SPLIT BRAIN: keeping the WAL failed as well, the diverged transactions will be lost"
+    return 0
+}
+
 recover_standby() {
     local primary_host="$1"
     local mode="$2"        # "basebackup-only": skip pg_rewind (WAL already gone)
@@ -4964,6 +5203,14 @@ recover_standby() {
     # standby fails forever with "record with incorrect prev-link" at that LSN
     # (dmkif, TC15 on 1.8.0). A standby has written no WAL of its own, so there
     # is nothing to rewind: rebuild it.
+    # A node that acknowledged commits without its standby (local record):
+    # keep what it wrote after the split before pg_rewind or pg_basebackup
+    # drops it. Decided by the record, not by the cluster state: a former
+    # primary may already have been started as a standby (lab 2026-12-20).
+    if [ -s "$(alone_record_file)" ] && ensure_pgpass; then
+        preserve_diverged "${primary_host}" "${rep_user}" "$PGPASS_FILE"
+    fi
+
     REWIND_NOOP=0
     if [ "$mode" != "basebackup-only" ] && [ "$(local_cluster_state)" = "in archive recovery" ]; then
         ocf_log warn "Data directory was not shut down cleanly while in recovery (crashed standby): pg_rewind would end its recovery and fork the timeline, rebuilding with pg_basebackup instead"
