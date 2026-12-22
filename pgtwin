@@ -5126,7 +5126,10 @@ preserve_diverged() {
     # least the size of the data directory again (the standby keeps growing).
     if [ -n "$need" ] && [ -n "$avail" ] && [ "$need" -le "$limit" ] && [ "$avail" -ge $((need * 2)) ]; then
         tmp="${dest}.partial"
-        if run_as_pguser cp -a --reflink=auto -- "${PGDATA}" "${tmp}" && run_as_pguser mv -T -- "${tmp}" "${dest}"; then
+        # Flush the copy before the rename and the directory after it: the
+        # record is cleared below, so the copy must survive a crash right away.
+        if run_as_pguser cp -a --reflink=auto -- "${PGDATA}" "${tmp}" && run_as_pguser sync -f -- "${tmp}" \
+            && run_as_pguser mv -T -- "${tmp}" "${dest}" && run_as_pguser sync -- "$(dirname "${dest}")"; then
             ocf_log err "SPLIT BRAIN: copy of the data directory kept in ${dest} (start it on its own to recover the rows; the agent never removes it)"
             clear_alone_record "handled by preserve_diverged"
             return 0
@@ -5157,7 +5160,8 @@ preserve_diverged() {
                 esac
                 run_as_pguser cp -a -- "$f" "$tmp/" || { kept=0; break; }
             done
-            if [ "$kept" = 1 ] && run_as_pguser mv -T -- "$tmp" "${dest}.pg_wal"; then
+            if [ "$kept" = 1 ] && run_as_pguser sync -f -- "$tmp" && run_as_pguser mv -T -- "$tmp" "${dest}.pg_wal" \
+                && run_as_pguser sync -- "$(dirname "${dest}")"; then
                 ocf_log err "SPLIT BRAIN: WAL from ${start} kept in ${dest}.pg_wal (pg_waldump -p ${dest}.pg_wal -t ${rtli} -s ${start})"
                 clear_alone_record "handled by preserve_diverged"
                 return 0
