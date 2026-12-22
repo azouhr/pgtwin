@@ -5079,14 +5079,30 @@ preserve_diverged() {
     # waiting for the standby when the primary turned asynchronous were
     # written before it and acknowledged by the switch itself (lab 2026-12-20).
     # Split point unknown: from the record, a lower bound.
+    #
+    # "Nothing to keep" only after a count that can be trusted: the split
+    # point is known and pg_waldump read at least one record from there on.
+    # pg_waldump prints nothing when the segment at the start is gone
+    # (recycled), and pg_rewind --dry-run gives no split point when this node
+    # was not shut down cleanly; in both cases the number is unknown and the
+    # copy is made. A copy too many is harmless, a missing one is not
+    # (review azouhr, 2026-12-22).
     [ -z "$rtli" ] && rtli=$stli
     if [ -n "$slsn" ]; then start=$slsn; else start=$rlsn; fi
     if [ -n "$start" ] && [ -n "$rtli" ] && pg_tool_available "${OCF_RESKEY_pg_bindir}/pg_waldump"; then
-        # pg_waldump stops with an error at the end of the WAL; the records
-        # before that are complete
-        commits=$(run_as_pguser "${OCF_RESKEY_pg_bindir}/pg_waldump" -p "${PGDATA}/pg_wal" -t "$rtli" -s "$start" 2>/dev/null \
-            | grep -c 'rmgr: Transaction .*desc: COMMIT')
-        if [ "$commits" = 0 ]; then
+        # pg_waldump stops with an error at the end of the WAL (its exit code
+        # never helps); the records before that are complete
+        local dump records
+        dump=$(run_as_pguser "${OCF_RESKEY_pg_bindir}/pg_waldump" -p "${PGDATA}/pg_wal" -t "$rtli" -s "$start" 2>/dev/null)
+        records=$(grep -c '^rmgr: ' <<<"$dump")
+        commits=$(grep -c 'rmgr: Transaction .*desc: COMMIT' <<<"$dump")
+        if [ "$records" -eq 0 ]; then
+            ocf_log err "preserve_diverged: pg_waldump read no WAL from ${start} on timeline ${rtli} (segment recycled?), the number of commits is unknown"
+            commits=unknown
+        elif [ -z "$slsn" ]; then
+            ocf_log err "preserve_diverged: split point unknown (${out##*$'\n'}), ${commits} commit(s) counted from the record are only a lower bound"
+            [ "$commits" = 0 ] && commits=unknown
+        elif [ "$commits" = 0 ]; then
             ocf_log info "preserve_diverged: no commits on this node after ${start} (timeline ${rtli}), nothing to keep"
             clear_alone_record "handled by preserve_diverged"
             return 0

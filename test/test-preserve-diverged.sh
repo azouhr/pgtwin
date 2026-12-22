@@ -98,6 +98,15 @@ fresh "1797683000 1 0/3000200"; FAKE_REWIND='pg_rewind: fatal: could not connect
 preserve_diverged host rep /pgpass; check "record, split point unknown: counts from the record, kept" 1 2 no
 grep -q -- '-t 1 -s 0/3000200' "$STORE/waldump.args" && ok "split point unknown: counts from the record" || bad "start point: $(cat "$STORE/waldump.args")"
 
+CKPT='rmgr: XLOG        len (rec/tot):    114/   114, tx:          0, lsn: 0/03000248, prev 0/03000210, desc: CHECKPOINT_ONLINE redo 0/3000210'
+
+fresh "1797683000 1 0/3000200"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=
+preserve_diverged host rep /pgpass; check "split point known, WAL there recycled (pg_waldump reads nothing): kept, count unknown" 1 unknown no
+
+fresh "1797683000 1 0/3000200"; FAKE_WALDUMP=$CKPT
+FAKE_REWIND='pg_rewind: fatal: target server must be shut down cleanly'
+preserve_diverged host rep /pgpass; check "crashed after turning async (no split point), no commit after the record: kept, count unknown" 1 unknown no
+
 OCF_RESKEY_preserve_diverged=false
 fresh "1797683000 1 0/3000200"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=$TWO
 preserve_diverged host rep /pgpass; check "parameter false: nothing kept, record untouched" 0 "" yes
