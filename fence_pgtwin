@@ -11,6 +11,8 @@
 #   2. after the delay, every address of the target (its corosync ring
 #      addresses plus extra_addresses) fails ping_count consecutive pings,
 #   3. if gateway_attribute is set: this node's gateway attribute is above 0.
+# With the stallguard agent in the cluster it confirms not before a stalled
+# target must have cut itself off (stallguard's timeout plus a margin).
 # Otherwise it fails and the fence stays unconfirmed (operator: stonith_admin
 # --confirm). In a real full partition both sides may get here; with the
 # gateway check only a side that still reaches its gateway goes on.
@@ -146,6 +148,22 @@ any_address_answers() {
     return $rc
 }
 
+# Seconds after which a stalled node has cut itself off: the largest timeout of
+# the stallguard resources in the CIB (default 10) plus 2; 0 without stallguard
+stallguard_wait() {
+    local ids id v max=0
+    ids=$(cibadmin -Q --xpath '//primitive[@type="stallguard"]' 2>/dev/null | \
+          sed -n 's/.*<primitive [^>]*id="\([^"]*\)".*/\1/p' | sort -u)
+    for id in $ids; do
+        v=$(crm_resource -r "$id" -g timeout 2>/dev/null)
+        v=${v%s}; v=${v%%.*}
+        case "$v" in ""|*[!0-9]*) v=10 ;; esac
+        [ "$v" -gt "$max" ] && max=$v
+    done
+    [ "$max" -gt 0 ] && max=$((max + 2))
+    echo "$max"
+}
+
 gateway_ok() {
     local v
     [ -n "$gateway_attribute" ] || return 0
@@ -219,6 +237,7 @@ if [ -z "$addrs" ]; then
     exit 1
 fi
 log warning "${action} ${target}: the other fence devices failed; checking whether ${target} is gone (delay ${delay}s, ${ping_count} pings to: ${addrs})"
+started=$SECONDS
 sleep "$delay"
 if is_member "$target"; then
     log err "${target} is a member of this cluster partition again: not confirming"
@@ -227,6 +246,13 @@ fi
 if any_address_answers "$ping_count" "$addrs"; then
     log err "${target} answers on at least one address: it is alive, not confirming (operator: stonith_admin --confirm ${target} once it is really down)"
     exit 1
+fi
+# The target stood still before it left the membership, so waiting from the
+# start of this check is on the safe side
+remaining=$(( $(stallguard_wait) - (SECONDS - started) ))
+if [ "$remaining" -gt 0 ]; then
+    log info "waiting ${remaining}s more: a stalled ${target} must have cut itself off (stallguard)"
+    sleep "$remaining"
 fi
 if is_member "$target"; then
     log err "${target} rejoined during the check: not confirming"

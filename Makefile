@@ -45,6 +45,7 @@ install:
 	install -d -m 0755 $(DESTDIR)$(OCF_DIR)
 	install -m 0755 $(NAME) $(DESTDIR)$(OCF_DIR)/$(NAME)
 	install -m 0755 $(NAME)-migrate $(DESTDIR)$(OCF_DIR)/$(NAME)-migrate
+	install -m 0755 stallguard $(DESTDIR)$(OCF_DIR)/stallguard
 	install -d -m 0755 $(DESTDIR)$(OCF_LIB_DIR)
 	install -m 0644 $(NAME)-container-lib.sh $(DESTDIR)$(OCF_LIB_DIR)/$(NAME)-container-lib.sh
 	install -d -m 0755 $(DESTDIR)$(SBIN_DIR)
@@ -59,6 +60,7 @@ uninstall:
 	@echo "Uninstalling pgtwin..."
 	rm -f $(INSTALL_AGENT)
 	rm -f $(DESTDIR)$(OCF_DIR)/$(NAME)-migrate
+	rm -f $(DESTDIR)$(OCF_DIR)/stallguard
 	rm -f $(DESTDIR)$(OCF_LIB_DIR)/$(NAME)-container-lib.sh
 	rm -f $(DESTDIR)$(SBIN_DIR)/fence_pgtwin
 	rm -rf $(INSTALL_DOCS)
@@ -73,6 +75,7 @@ test:
 	@grep -q "pgsql_monitor()" $(NAME) || (echo "ERROR: Missing pgsql_monitor function"; exit 1)
 	@grep -q "pgsql_promote()" $(NAME) || (echo "ERROR: Missing pgsql_promote function"; exit 1)
 	@grep -q "pgsql_demote()" $(NAME) || (echo "ERROR: Missing pgsql_demote function"; exit 1)
+	python3 test/test-stallguard.py
 	@echo "All tests passed."
 
 tarball:

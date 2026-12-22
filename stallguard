@@ -1,0 +1,686 @@
+#!/usr/bin/python3
+"""stallguard - OCF resource agent: a node that stood still must not go on.
+
+A machine that stops for a while (overcommitted host, paused VM, long live
+migration, starvation) does not notice it. When it goes on, the rest of the
+cluster may have replaced it. stallguard turns "may operate" into a permission
+that expires by itself: nftables lets packets through the guarded interfaces
+only while a set element with a timeout exists. A real-time process renews it.
+After a stall the kernel finds it expired, the network is cut without anybody
+having to act, and the process carries out the configured action.
+
+One file: resource agent (start, stop, monitor, ...) and the process itself.
+Copyright: same license as pgtwin (GPL-2.0-or-later)
+"""
+import ctypes
+import fcntl
+import glob
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+VERSION = "1.8.7"
+OK, ERR_GENERIC, ERR_ARGS, ERR_UNIMPL = 0, 1, 2, 3
+ERR_INSTALLED, ERR_CONFIGURED, NOT_RUNNING = 5, 6, 7
+
+RUN = "/run/stallguard"
+LOCK, STATUS, TRIPPED = RUN + "/lock", RUN + "/status", RUN + "/tripped"
+LAST = "/var/lib/stallguard/last"
+TABLE = "stallguard"
+# Seconds between two looks at the clocks. A paused machine goes on with its own
+# timers as if nothing had happened: until the next look it still answers.
+LOOK = 0.1
+
+DEFAULTS = {"timeout": "10", "interval": "1", "interfaces": "", "action": "reset",
+            "clock_tolerance": "2", "clock_backward": "warn", "clock_source": "auto"}
+
+METADATA = """<?xml version="1.0"?>
+<!DOCTYPE resource-agent SYSTEM "ra-api-1.dtd">
+<resource-agent name="stallguard" version="{version}">
+<version>1.1</version>
+<longdesc lang="en">
+Cuts the network of a node that stood still for longer than timeout, and then
+resets it. Run it as a clone on all nodes, ordered before the resources it
+protects. A stalled node (overcommitted host, paused virtual machine, long live
+migration) does not know that others may have taken over; the permission to
+use the network therefore expires in the kernel unless it is renewed.
+
+It does not help when only the connection between the nodes is cut: both nodes
+are awake then and keep renewing.
+
+Needs nftables with netdev egress hooks (kernel 5.16 or newer), libnftables and
+python3. Virtual machines should offer the clock of their host (ptp_kvm or the
+emulated hardware clock); the hosts must be synchronized by NTP.
+</longdesc>
+<shortdesc lang="en">Cuts off and resets a node after a stall</shortdesc>
+<parameters>
+<parameter name="timeout">
+<longdesc lang="en">
+Longest stall in seconds after which the node may go on. Must be shorter than
+the time after which other nodes take over without having stopped this one;
+fence_pgtwin reads this value and waits for it.
+</longdesc>
+<shortdesc lang="en">Longest tolerated stall (s)</shortdesc>
+<content type="string" default="{timeout}"/>
+</parameter>
+<parameter name="interval">
+<longdesc lang="en">Seconds between two renewals; at most a third of timeout.</longdesc>
+<shortdesc lang="en">Renewal interval (s)</shortdesc>
+<content type="string" default="{interval}"/>
+</parameter>
+<parameter name="interfaces">
+<longdesc lang="en">
+Network interfaces to cut, separated by spaces or commas. Empty: all physical
+interfaces (bridges, bonds and VLANs on top of them are cut with them). An
+interface left out stays usable for maintenance; it must not carry a corosync
+ring.
+</longdesc>
+<shortdesc lang="en">Interfaces to cut</shortdesc>
+<content type="string" default="{interfaces}"/>
+</parameter>
+<parameter name="action">
+<longdesc lang="en">
+What follows the cut. reset: immediate reset through sysrq. reboot: orderly
+reboot, reset if it takes longer than 60 s. none: the node stays cut off,
+Pacemaker and corosync are killed, and interfaces that are not cut accept only
+ssh, so that the node cannot fence others; it stays like that until a reboot.
+Other services keep running without network.
+</longdesc>
+<shortdesc lang="en">reset, reboot or none</shortdesc>
+<content type="select" default="{action}">
+<option value="reset"/><option value="reboot"/><option value="none"/>
+</content>
+</parameter>
+<parameter name="clock_tolerance">
+<longdesc lang="en">
+Difference in seconds between the clock of the host and the monotonic clock of
+the node that is ignored per renewal. The hardware clock counts whole seconds.
+</longdesc>
+<shortdesc lang="en">Tolerated clock difference (s)</shortdesc>
+<content type="string" default="{clock_tolerance}"/>
+</parameter>
+<parameter name="clock_backward">
+<longdesc lang="en">
+What to do when the clock of the host goes backward compared to the clock of
+the node, for example after a live migration to a host whose clock is behind.
+This can hide a stall. ignore, warn (log it) or act (like a stall).
+</longdesc>
+<shortdesc lang="en">Clock went backward: ignore, warn or act</shortdesc>
+<content type="select" default="{clock_backward}">
+<option value="ignore"/><option value="warn"/><option value="act"/>
+</content>
+</parameter>
+<parameter name="clock_source">
+<longdesc lang="en">
+Clock outside this node: ptp (host clock through ptp_kvm), rtc (hardware
+clock), none, or auto (ptp if there is one, otherwise rtc).
+</longdesc>
+<shortdesc lang="en">auto, ptp, rtc or none</shortdesc>
+<content type="select" default="{clock_source}">
+<option value="auto"/><option value="ptp"/><option value="rtc"/><option value="none"/>
+</content>
+</parameter>
+</parameters>
+<actions>
+<action name="start" timeout="20s"/>
+<action name="stop" timeout="20s"/>
+<action name="monitor" timeout="20s" interval="5s" depth="0"/>
+<action name="validate-all" timeout="20s"/>
+<action name="meta-data" timeout="5s"/>
+</actions>
+</resource-agent>
+"""
+
+
+def log(level, msg):
+    """Syslog; never blocks the caller for long."""
+    prio = {"err": 3, "warn": 4, "info": 6}[level]
+    line = "<%d>stallguard[%d]: %s" % (24 + prio, os.getpid(), msg)
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        s.sendto(line.encode(), "/dev/log")
+        s.close()
+    except OSError:
+        pass
+    if sys.stderr:
+        try:
+            print("stallguard: " + msg, file=sys.stderr)
+        except OSError:
+            pass
+
+
+class ConfigError(Exception):
+    pass
+
+
+# --- configuration ----------------------------------------------------------
+
+def seconds(name, text):
+    t = text.strip()
+    for suffix, factor in (("ms", 0.001), ("s", 1), ("", 1)):
+        if t.endswith(suffix):
+            try:
+                value = float(t[:len(t) - len(suffix)]) * factor
+            except ValueError:
+                break
+            if 0 < value < 86400:
+                return value
+            break
+    raise ConfigError("%s=%r is not a number of seconds" % (name, text))
+
+
+def physical_interfaces():
+    return sorted(d.split("/")[4] for d in glob.glob("/sys/class/net/*/device"))
+
+
+def lower_interfaces(name):
+    """The interfaces below name (bond, bridge, VLAN), or name itself."""
+    lower = [os.path.basename(p)[len("lower_"):] for p in glob.glob("/sys/class/net/%s/lower_*" % name)]
+    if not lower:
+        return {name}
+    return set().union(*(lower_interfaces(i) for i in lower))
+
+
+def ring_interfaces(conf="/etc/corosync/corosync.conf"):
+    """Interfaces of this node that carry a corosync ring."""
+    try:
+        with open(conf) as f:
+            names = [l.split(":", 1)[1].strip() for l in f
+                     if l.strip().startswith("ring") and "_addr:" in l.replace(" ", "")]
+    except OSError:
+        return set()
+    addrs = set()
+    for n in names:
+        try:
+            addrs.update(i[4][0] for i in socket.getaddrinfo(n, None))
+        except OSError:
+            pass
+    out = subprocess.run(["ip", "-j", "addr"], stdout=subprocess.PIPE, check=False).stdout
+    return {i["ifname"] for i in json.loads(out or "[]") for a in i.get("addr_info", [])
+            if a.get("local") in addrs and i["ifname"] != "lo"}
+
+
+def config(env=os.environ):
+    c = {k: env.get("OCF_RESKEY_" + k, v) for k, v in DEFAULTS.items()}
+    for k in ("timeout", "interval", "clock_tolerance"):
+        c[k] = seconds(k, c[k])
+    for k, allowed in (("action", ("reset", "reboot", "none")),
+                       ("clock_backward", ("ignore", "warn", "act")),
+                       ("clock_source", ("auto", "ptp", "rtc", "none"))):
+        if c[k] not in allowed:
+            raise ConfigError("%s=%r: must be one of %s" % (k, c[k], ", ".join(allowed)))
+    if c["interval"] * 3 > c["timeout"]:
+        raise ConfigError("interval must be at most a third of timeout")
+    c["interfaces"] = c["interfaces"].replace(",", " ").split() or physical_interfaces()
+    return c
+
+
+def validate(c):
+    if not c["interfaces"]:
+        raise ConfigError("no physical interface found, set interfaces")
+    for i in c["interfaces"]:
+        # nft accepts names that do not exist and then guards nothing
+        if i == "lo" or not os.path.isdir("/sys/class/net/" + i):
+            raise ConfigError("interface %s does not exist or cannot be cut" % i)
+    cut = set(c["interfaces"])
+    for r in ring_interfaces():
+        if r not in cut and not lower_interfaces(r) <= cut:
+            raise ConfigError("interface %s carries a corosync ring but is not cut: a stalled node "
+                              "would come back into the cluster over it" % r)
+
+
+# --- nftables, in this process (no fork while the machine is in trouble) ----
+
+class Nft:
+    def __init__(self):
+        lib = ctypes.CDLL("libnftables.so.1")
+        lib.nft_ctx_new.restype = ctypes.c_void_p
+        lib.nft_ctx_get_error_buffer.restype = ctypes.c_char_p
+        self.lib, self.ctx = lib, ctypes.c_void_p(lib.nft_ctx_new(0))
+        lib.nft_ctx_set_dry_run.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+        lib.nft_ctx_buffer_output(self.ctx)
+        lib.nft_ctx_buffer_error(self.ctx)
+
+    def run(self, commands):
+        """True if all commands were applied (one transaction), else False."""
+        rc = self.lib.nft_run_cmd_from_buffer(self.ctx, commands.encode())
+        self.error = (self.lib.nft_ctx_get_error_buffer(self.ctx) or b"").decode().split("\n")[0]
+        return rc == 0
+
+
+def rules(c):
+    devices = ", ".join('"%s"' % i for i in c["interfaces"])
+    return """add table netdev {t}
+delete table netdev {t}
+add table netdev {t}
+add set netdev {t} permit {{ type ifname; flags timeout; }}
+add chain netdev {t} in {{ type filter hook ingress devices = {{ {d} }} priority -500; policy drop; }}
+add chain netdev {t} out {{ type filter hook egress devices = {{ {d} }} priority -500; policy drop; }}
+add rule netdev {t} in iifname @permit accept
+add rule netdev {t} out oifname @permit accept
+add element netdev {t} permit {{ {e} }}
+""".format(t=TABLE, d=devices, e=elements(c, True))
+
+
+def elements(c, with_timeout):
+    suffix = " timeout %dms" % round(c["timeout"] * 1000) if with_timeout else ""
+    return ", ".join('"%s"%s' % (i, suffix) for i in c["interfaces"])
+
+
+def renewal(c):
+    # delete fails on an expired element, and with it the whole transaction:
+    # an expired permission cannot be renewed, whatever happens in between
+    return "delete element netdev {t} permit {{ {o} }}\nadd element netdev {t} permit {{ {n} }}\n".format(
+        t=TABLE, o=elements(c, False), n=elements(c, True))
+
+
+def table_exists(nft):
+    return nft.run("list table netdev " + TABLE)
+
+
+def permitted(nft, c):
+    return nft.run('get element netdev %s permit { "%s" }' % (TABLE, c["interfaces"][0]))
+
+
+def lockdown_rules(c):
+    cut = ", ".join('"%s"' % i for i in c["interfaces"])
+    return """add table inet {t}_lock
+delete table inet {t}_lock
+add table inet {t}_lock
+add chain inet {t}_lock incoming {{ type filter hook input priority -400; policy drop; }}
+add chain inet {t}_lock forwarded {{ type filter hook forward priority -400; policy drop; }}
+add chain inet {t}_lock outgoing {{ type filter hook output priority -400; policy drop; }}
+add rule inet {t}_lock incoming iifname "lo" accept
+add rule inet {t}_lock incoming iifname {{ {c} }} drop
+add rule inet {t}_lock incoming tcp dport 22 accept
+add rule inet {t}_lock incoming meta l4proto {{ icmp, ipv6-icmp }} accept
+add rule inet {t}_lock incoming udp dport {{ 68, 546 }} accept
+add rule inet {t}_lock outgoing oifname "lo" accept
+add rule inet {t}_lock outgoing oifname {{ {c} }} drop
+add rule inet {t}_lock outgoing tcp sport 22 accept
+add rule inet {t}_lock outgoing meta l4proto {{ icmp, ipv6-icmp }} accept
+add rule inet {t}_lock outgoing udp sport {{ 68, 546 }} accept
+""".format(t=TABLE, c=cut)
+
+
+# --- clocks -----------------------------------------------------------------
+
+class Clocks:
+    """Guest clocks, and one clock that goes on while the machine is paused."""
+
+    def __init__(self, source):
+        self.kind, self.read_host = "none", None
+        if source in ("auto", "ptp") and self._ptp():
+            self.kind = "ptp"
+        elif source in ("auto", "rtc") and self._rtc():
+            self.kind = "rtc"
+        if source in ("ptp", "rtc") and self.kind == "none":
+            raise ConfigError("clock_source=%s is not available" % source)
+
+    def _ptp(self):
+        for d in sorted(glob.glob("/sys/class/ptp/ptp*")):
+            try:
+                with open(d + "/clock_name") as f:
+                    if "KVM" not in f.read():
+                        continue
+                self.fd = os.open("/dev/" + os.path.basename(d), os.O_RDONLY)
+                clock = (~self.fd << 3) | 3
+                time.clock_gettime(clock)
+            except OSError:
+                continue
+            self.read_host = lambda: time.clock_gettime(clock)
+            return True
+        return False
+
+    def _rtc(self):
+        path = "/sys/class/rtc/rtc0/since_epoch"
+
+        def read():
+            with open(path) as f:
+                return float(f.read())
+        try:
+            read()
+        except (OSError, ValueError):
+            return False
+        self.read_host = read
+        return True
+
+    def read(self):
+        guest = max(time.clock_gettime(time.CLOCK_MONOTONIC), time.clock_gettime(time.CLOCK_BOOTTIME))
+        try:
+            host = self.read_host() if self.read_host else None
+        except (OSError, ValueError):
+            host = None
+        return guest, host
+
+
+def judge(before, now, c):
+    """Compare two clock readings: (verdict, stall in seconds, clock difference).
+
+    verdict: ok, stall, or backward. From inside, a pause and a new host whose
+    clock is ahead look the same; both count as a stall."""
+    guest = now[0] - before[0]
+    if before[1] is None or now[1] is None:
+        return ("stall" if guest >= c["timeout"] else "ok"), guest, 0.0
+    host = now[1] - before[1]
+    diff = host - guest
+    stall = max(guest, host if diff > c["clock_tolerance"] else guest)
+    if stall >= c["timeout"]:
+        return "stall", stall, diff
+    if diff < -c["clock_tolerance"]:
+        return "backward", stall, diff
+    return "ok", stall, diff
+
+
+# --- after a stall ----------------------------------------------------------
+
+def sysrq_reset():
+    # /proc/sysrq-trigger works for root whatever kernel.sysrq allows
+    try:
+        with open("/proc/sysrq-trigger", "w") as f:
+            f.write("b")
+    except OSError as e:
+        log("err", "reset through sysrq failed: %s" % e)
+
+
+def record(text, limit=1.0):
+    """Keep the reason across the reset, but never wait long for a sick disk."""
+    def write():
+        try:
+            os.makedirs(os.path.dirname(LAST), exist_ok=True)
+            with open(LAST, "w") as f:
+                f.write(text + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            pass
+    t = threading.Thread(target=write, daemon=True)
+    t.start()
+    t.join(limit)
+
+
+def kill_cluster():
+    for _ in range(3):
+        for p in glob.glob("/proc/[0-9]*/comm"):
+            try:
+                with open(p) as f:
+                    name = f.read().strip()
+                if name.startswith("pacemaker") or name == "corosync":
+                    os.kill(int(p.split("/")[2]), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+        # systemd would start Pacemaker again
+        subprocess.run(["systemctl", "--runtime", "mask", "pacemaker", "corosync"], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def trip(nft, c, reason):
+    """Cut the network and carry out the action. Does not return for reset."""
+    nft.run("flush set netdev %s permit" % TABLE)
+    try:
+        os.makedirs(RUN, exist_ok=True)
+        with open(TRIPPED, "w") as f:
+            f.write(reason + "\n")
+    except OSError:
+        pass
+    if c["action"] == "none":
+        locked = nft.run(lockdown_rules(c))
+        error = nft.error
+        kill_cluster()
+        if not locked:
+            # Cut off but still able to fence others: not a safe state to keep
+            log("err", "%s: cannot close the remaining interfaces (%s), resetting" % (reason, error))
+            record("%s %s, action none failed, reset" % (time.strftime("%F %T"), reason))
+            sysrq_reset()
+            return
+        log("err", "%s: network cut (%s), cluster stack killed; this node stays out until it is rebooted"
+            % (reason, " ".join(c["interfaces"])))
+        record("%s %s, action none" % (time.strftime("%F %T"), reason))
+        return
+    log("err", "%s: network cut (%s), %s" % (reason, " ".join(c["interfaces"]), c["action"]))
+    record("%s %s, action %s" % (time.strftime("%F %T"), reason, c["action"]))
+    if c["action"] == "reboot":
+        try:
+            subprocess.Popen(["systemctl", "reboot"], stdin=subprocess.DEVNULL, start_new_session=True)
+            time.sleep(60)
+        except OSError:
+            pass
+    sysrq_reset()
+
+
+# --- the process ------------------------------------------------------------
+
+def write_status(text):
+    with open(STATUS + ".new", "w") as f:
+        f.write(text)
+    os.rename(STATUS + ".new", STATUS)
+
+
+def realtime():
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mlockall(3) != 0:
+        log("warn", "cannot lock memory")
+    try:
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(50))
+    except OSError as e:
+        log("warn", "no real-time priority: %s" % e)
+    try:
+        with open("/proc/self/oom_score_adj", "w") as f:
+            f.write("-1000")
+    except OSError:
+        pass
+
+
+def guard(c, lock):
+    """Main loop; holds lock for its lifetime."""
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    nft, clocks = Nft(), Clocks(c["clock_source"])
+    nft.lib.nft_ctx_set_dry_run(nft.ctx, True)
+    usable = c["action"] != "none" or nft.run(lockdown_rules(c))
+    nft.lib.nft_ctx_set_dry_run(nft.ctx, False)
+    if not usable:
+        write_status("failed action none is not possible: " + nft.error)
+        return ERR_GENERIC
+    realtime()
+    before = clocks.read()
+    if not nft.run(rules(c)):
+        write_status("failed cannot set up nftables: " + nft.error)
+        return ERR_GENERIC
+    write_status("running %.3f" % before[0])
+    log("info", "guarding %s: timeout %gs, action %s, clock %s"
+        % (" ".join(c["interfaces"]), c["timeout"], c["action"], clocks.kind))
+    while not stop.wait(min(LOOK, c["interval"])):
+        now = clocks.read()
+        verdict, stall, diff = judge(before, now, c)
+        if verdict == "ok" and diff <= c["clock_tolerance"] and now[0] - before[0] < c["interval"]:
+            continue
+        if verdict == "stall":
+            return trip(nft, c, "stood still for %.1f s (limit %gs, host clock %+.1f s)"
+                        % (stall, c["timeout"], diff))
+        if verdict == "backward" and c["clock_backward"] != "ignore":
+            text = "host clock went back by %.1f s, a stall may be hidden" % -diff
+            if c["clock_backward"] == "act":
+                return trip(nft, c, text)
+            log("warn", text)
+        elif diff > c["clock_tolerance"]:
+            log("warn", "paused for %.1f s, below the limit of %gs" % (diff, c["timeout"]))
+        if not nft.run(renewal(c)):
+            error = nft.error
+            if table_exists(nft):
+                if not permitted(nft, c):
+                    return trip(nft, c, "permission expired (limit %gs)" % c["timeout"])
+                log("warn", "renewal failed, trying again: " + error)
+                continue  # the clock keeps counting from the last renewal
+            log("err", "the nftables table was removed by somebody else, setting it up again")
+            if not nft.run(rules(c)):
+                log("err", "cannot set up nftables: " + nft.error)
+                continue
+        before = now
+        write_status("running %.3f" % now[0])
+    nft.run("delete table netdev " + TABLE)
+    write_status("stopped")
+    log("info", "stopped, network no longer guarded")
+    return OK
+
+
+# --- resource agent ---------------------------------------------------------
+
+def daemon_alive():
+    try:
+        fd = os.open(LOCK, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def daemon_pid():
+    with open(LOCK) as f:
+        return int(f.read().strip())
+
+
+def status():
+    try:
+        with open(STATUS) as f:
+            return f.read().split(" ", 1)
+    except OSError:
+        return [""]
+
+
+def monitor(c):
+    if daemon_alive():
+        s = status()
+        if s[0] == "running" and time.clock_gettime(time.CLOCK_BOOTTIME) - float(s[1]) < c["timeout"]:
+            return OK
+        log("err", "the guard process does not renew: %s" % " ".join(s))
+        return ERR_GENERIC
+    if os.path.exists(TRIPPED):
+        log("err", "this node was cut off after a stall and needs a reboot")
+        return ERR_GENERIC
+    if table_exists(Nft()):
+        log("err", "the guard process died")
+        return ERR_GENERIC
+    return NOT_RUNNING
+
+
+def leftover(c):
+    """The process died: may the network be opened again? Not if it expired."""
+    nft = Nft()
+    if table_exists(nft) and not permitted(nft, c):
+        trip(nft, c, "permission expired without a guard process")
+        return True
+    return False
+
+
+def start(c):
+    if os.path.exists(TRIPPED):
+        log("err", "this node was cut off after a stall, reboot it first")
+        return ERR_GENERIC
+    if monitor(c) == OK:
+        return OK
+    if daemon_alive() and stop(c) != OK or leftover(c):
+        return ERR_GENERIC
+    os.makedirs(RUN, exist_ok=True)
+    if c["clock_source"] in ("auto", "ptp") and not glob.glob("/sys/class/ptp/ptp*"):
+        subprocess.run(["modprobe", "-q", "ptp_kvm"], check=False, stderr=subprocess.DEVNULL)
+    if os.path.exists(LAST):
+        with open(LAST) as f:
+            log("warn", "last time this node was cut off: " + f.read().strip())
+        os.rename(LAST, LAST + ".reported")
+    if os.path.exists(STATUS):
+        os.unlink(STATUS)
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        rc = ERR_GENERIC
+        try:
+            null = os.open("/dev/null", os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            os.closerange(3, 256)
+            os.chdir("/")
+            lock = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.ftruncate(lock, 0)
+            os.write(lock, b"%d\n" % os.getpid())
+            rc = guard(c, lock) or OK
+        except Exception as e:  # pylint: disable=broad-except
+            log("err", "guard process failed: %r" % e)
+            try:
+                write_status("failed %r" % e)
+            except OSError:
+                pass
+        os._exit(rc)
+    os.wait()
+    for _ in range(100):
+        s = status()
+        if s[0] == "running":
+            return OK
+        if s[0] == "failed":
+            log("err", " ".join(s))
+            return ERR_GENERIC
+        time.sleep(0.1)
+    log("err", "the guard process did not start")
+    return ERR_GENERIC
+
+
+def stop(c):
+    if daemon_alive():
+        os.kill(daemon_pid(), signal.SIGTERM)
+        for _ in range(100):
+            if not daemon_alive():
+                break
+            time.sleep(0.1)
+        else:
+            log("err", "the guard process does not stop")
+            return ERR_GENERIC
+    if os.path.exists(TRIPPED):
+        return OK  # stays cut off until the reboot
+    if leftover(c):
+        return ERR_GENERIC
+    nft = Nft()
+    if table_exists(nft) and not nft.run("delete table netdev " + TABLE):
+        log("err", "cannot remove the nftables table: " + nft.error)
+        return ERR_GENERIC
+    return OK
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) == 2 else ""
+    if action in ("meta-data", "metadata"):
+        print(METADATA.format(version=VERSION, **DEFAULTS), end="")
+        return OK
+    if action not in ("start", "stop", "monitor", "status", "validate-all"):
+        print("usage: stallguard {start|stop|monitor|validate-all|meta-data}", file=sys.stderr)
+        return OK if action in ("help", "usage") else ERR_UNIMPL
+    try:
+        c = config()
+        if action in ("start", "validate-all"):
+            validate(c)
+    except ConfigError as e:
+        log("err", str(e))
+        return ERR_CONFIGURED
+    try:
+        Nft()
+    except OSError as e:
+        log("err", "libnftables is missing: %s" % e)
+        return NOT_RUNNING if action == "monitor" and not daemon_alive() else ERR_INSTALLED
+    return {"start": start, "stop": stop, "monitor": monitor, "status": monitor,
+            "validate-all": lambda _: OK}[action](c)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

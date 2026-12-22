@@ -30,6 +30,9 @@ Requires:       bash
 Requires:       gawk
 Requires:       grep
 Requires:       util-linux
+# stallguard
+Requires:       nftables
+Requires:       python3
 
 # Build dependencies (minimal for noarch shell script)
 BuildRequires:  bash
@@ -75,6 +78,7 @@ install -d -m 0755 %{buildroot}%{_prefix}/lib/ocf/resource.d/heartbeat
 # Install the OCF resource agent
 install -m 0755 pgtwin %{buildroot}%{_prefix}/lib/ocf/resource.d/heartbeat/pgtwin
 install -m 0755 pgtwin-migrate %{buildroot}%{_prefix}/lib/ocf/resource.d/heartbeat/pgtwin-migrate
+install -m 0755 stallguard %{buildroot}%{_prefix}/lib/ocf/resource.d/heartbeat/stallguard
 install -d -m 0755 %{buildroot}%{_sbindir}
 install -m 0755 fence_pgtwin %{buildroot}%{_sbindir}/fence_pgtwin
 # Container mode library, sourced by pgtwin from OCF_FUNCTIONS_DIR
@@ -101,6 +105,7 @@ install -m 0644 doc/* %{buildroot}%{_docdir}/%{name}/
 %dir %{_prefix}/lib/ocf/lib/heartbeat
 %{_prefix}/lib/ocf/resource.d/heartbeat/pgtwin
 %{_prefix}/lib/ocf/resource.d/heartbeat/pgtwin-migrate
+%{_prefix}/lib/ocf/resource.d/heartbeat/stallguard
 %{_prefix}/lib/ocf/lib/heartbeat/pgtwin-container-lib.sh
 %{_sbindir}/fence_pgtwin
 %license %{_docdir}/%{name}/LICENSE

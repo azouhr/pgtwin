@@ -1,3 +1,12 @@
+## [Unreleased]
+
+### Added
+- **`stallguard`**, a resource agent against stalls: a node that stood still longer than `timeout` (paused VM,
+  overcommitted host, long live migration) is cut off the network by an expiring nftables permission and then
+  reset, before it can serve outdated data as a second primary. See `doc/STALLGUARD.md`.
+- `fence_pgtwin` reads the `timeout` of `stallguard` from the cluster configuration, if there is one, and
+  confirms not before a stalled node must have cut itself off.
+
 ## [1.8.7] - 2026-12-08
 
 Release notes: `releasenotes/RELEASE_v1.8.7.md`. Container mode contributed by dmkif (PR #21).
