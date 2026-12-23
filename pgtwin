@@ -5096,12 +5096,12 @@ preserve_diverged() {
         dump=$(run_as_pguser "${OCF_RESKEY_pg_bindir}/pg_waldump" -p "${PGDATA}/pg_wal" -t "$rtli" -s "$start" 2>/dev/null)
         records=$(grep -c '^rmgr: ' <<<"$dump")
         commits=$(grep -c 'rmgr: Transaction .*desc: COMMIT' <<<"$dump")
-        if [ "$records" -eq 0 ]; then
-            ocf_log err "preserve_diverged: pg_waldump read no WAL from ${start} on timeline ${rtli} (segment recycled?), the number of commits is unknown"
-            commits=unknown
-        elif [ -z "$slsn" ]; then
+        if [ -z "$slsn" ]; then
             ocf_log err "preserve_diverged: split point unknown (${out##*$'\n'}), ${commits} commit(s) counted from the record are only a lower bound"
             [ "$commits" = 0 ] && commits=unknown
+        elif [ "$records" -eq 0 ]; then
+            ocf_log err "preserve_diverged: pg_waldump read no WAL from the split point ${start} on timeline ${rtli} (segment recycled?), the number of commits is unknown"
+            commits=unknown
         elif [ "$commits" = 0 ]; then
             ocf_log info "preserve_diverged: no commits on this node after ${start} (timeline ${rtli}), nothing to keep"
             clear_alone_record "handled by preserve_diverged"
