@@ -1281,6 +1281,10 @@ other node has and this one lacks (it is rewound or rebuilt when it rejoins).
 | Both nodes ran as primary after a full partition | before the partition heals, stop the side to discard (`crm cluster stop` there) and start it again only after the heal (started while still cut off, it would be promoted alone again); it is rewound and its commits since the partition are lost. Without this, after the heal the node promoted last stays primary automatically |
 | Alone without gateway (`isolation_action=demote`, "Alone without gateway") | restore the gateway, or `crm resource param postgres-db set isolation_action none` |
 
+Two rows can apply at once: a standby whose cluster was stopped while the primary went on is often "recorded as not in
+sync" and also "alone". Then run both commands. To see what is set on `<node>`:
+`crm_attribute -N <node> -n pgtwin-unsynced-postgres-db -l forever -G`.
+
 Check the data first: `sudo -u postgres pg_controldata /var/lib/pgsql/data | grep -E "TimeLineID|checkpoint location"`
 on both nodes (higher timeline, then higher location = newer data).
 
