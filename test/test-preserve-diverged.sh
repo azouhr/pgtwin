@@ -107,6 +107,27 @@ fresh "1797683000 1 0/3000200"; FAKE_WALDUMP=$CKPT
 FAKE_REWIND='pg_rewind: fatal: target server must be shut down cleanly'
 preserve_diverged host rep /pgpass; check "crashed after turning async (no split point), no commit after the record: kept, count unknown" 1 unknown no
 
+# Links out of the data directory: a started copy would write to the files of the live database
+fresh "1797683000 1 0/3000200"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=$TWO
+mkdir -p "$PGDATA/pg_tblspc" "$STORE/ts"; ln -s "$STORE/ts" "$PGDATA/pg_tblspc/16384"
+preserve_diverged host rep /pgpass; check "tablespace: no copy" 0 2 no
+[ -n "$(find "$STORE" -maxdepth 1 -name 'data.diverged.*.pg_wal')" ] && ok "tablespace: WAL kept" || bad "tablespace: WAL not kept"
+
+fresh "1797683000 1 0/3000200"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=$TWO
+rm -rf "$STORE/wal"; mv "$PGDATA/pg_wal" "$STORE/wal"; ln -s "$STORE/wal" "$PGDATA/pg_wal"
+preserve_diverged host rep /pgpass; check "pg_wal is a link: no copy" 0 2 no
+w=$(find "$STORE" -maxdepth 1 -name 'data.diverged.*.pg_wal' | head -1)
+[ -n "$w" ] && [ -f "$w/000000010000000000000003" ] && ok "pg_wal is a link: WAL kept" || bad "pg_wal is a link: WAL not kept"
+
+# A copy that takes too long must not use up the timeout of the start operation
+fresh "1797683000 1 0/3000200"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=$TWO
+printf '#!/bin/sh\ncase "$*" in *--reflink*) exec sleep 20 ;; esac\nexec /usr/bin/cp "$@"\n' > "$OCF_RESKEY_pg_bindir/cp"; chmod +x "$OCF_RESKEY_pg_bindir/cp"
+OCF_RESKEY_CRM_meta_timeout=3000; t0=$SECONDS; OLDPATH=$PATH; PATH="$OCF_RESKEY_pg_bindir:$PATH"
+preserve_diverged host rep /pgpass; PATH=$OLDPATH; unset OCF_RESKEY_CRM_meta_timeout
+check "copy too slow: given up" 0 2 no
+[ $((SECONDS - t0)) -lt 10 ] && ok "copy too slow: stopped in time" || bad "copy too slow: took $((SECONDS - t0)) s"
+[ -n "$(find "$STORE" -maxdepth 1 -name 'data.diverged.*.pg_wal')" ] && ok "copy too slow: WAL kept" || bad "copy too slow: WAL not kept"
+
 OCF_RESKEY_preserve_diverged=false
 fresh "1797683000 1 0/3000200"; FAKE_REWIND=$SPLIT1; FAKE_WALDUMP=$TWO
 preserve_diverged host rep /pgpass; check "parameter false: nothing kept, record untouched" 0 "" yes

@@ -552,9 +552,11 @@ the timelines split and counts the COMMIT records written after both points
 (pg_waldump). If there are any, the agent logs SPLIT BRAIN, sets the permanent
 node attribute pgtwin-diverged-commits and copies the data directory to
 PGDATA.diverged.TIMESTAMP (first under a .partial name, renamed when complete).
-The copy can be started on its own to recover the rows.
+The copy can be started on its own to recover the rows (QUICKSTART.md, "Rows
+kept after a split brain").
 
-The copy is made only if the data directory is at most preserve_diverged_limit_mb
+With tablespaces, or if pg_wal is a link, only the WAL is kept: the copy would
+share files with the live database. The copy is made only if the data directory is at most preserve_diverged_limit_mb
 and at least twice its size is free; otherwise only the WAL from the start point
 on is kept (PGDATA.diverged.TIMESTAMP.pg_wal, readable with pg_waldump).
 
@@ -569,8 +571,8 @@ attribute with: crm_attribute -N NODE -n pgtwin-diverged-commits -l forever -D
 <parameter name="preserve_diverged_limit_mb" unique="0">
 <longdesc lang="en">
 Largest data directory (MB) that preserve_diverged copies. The copy runs inside
-the start operation: keep this below what the disk copies within the start
-timeout (no reflink on ext4). Above it only the WAL is kept.
+the start operation and gets at most a third of its timeout (no reflink on
+ext4). Above the limit, or if the copy takes longer, only the WAL is kept.
 </longdesc>
 <shortdesc lang="en">Size limit for the diverged copy (MB)</shortdesc>
 <content type="integer" default="${OCF_RESKEY_preserve_diverged_limit_mb_default}" />
@@ -2448,6 +2450,25 @@ validate_pghba_config() {
     return 0
 }
 
+# check_synchronous_commit <value>: does a commit wait until the standby has it on
+# disk? Returns 1 after a warning.
+check_synchronous_commit() {
+    case "$1" in
+        on|remote_apply)
+            ocf_log info "✓ synchronous_commit='$1' (OK for sync mode)"
+            return 0 ;;
+        remote_write)
+            ocf_log warn "CONFIGURATION WARNING: synchronous_commit='remote_write' with rep_mode='sync': a commit is acknowledged before the standby has flushed it to disk"
+            ocf_log warn "If both nodes lose power, or the standby crashes just before it has to take over, acknowledged commits can be lost" ;;
+        "")
+            ocf_log warn "CONFIGURATION WARNING: could not read synchronous_commit" ;;
+        *)
+            ocf_log warn "CONFIGURATION WARNING: synchronous_commit='$1' with rep_mode='sync': commits do not wait for the standby, a failover loses acknowledged commits" ;;
+    esac
+    ocf_log warn "RECOMMENDED: synchronous_commit = on"
+    return 1
+}
+
 # Check PostgreSQL configuration for replication requirements
 check_postgresql_config() {
     local config_ok=0
@@ -2508,14 +2529,7 @@ check_postgresql_config() {
     # 5. Check synchronous_commit (for sync replication mode)
     if [ "${OCF_RESKEY_rep_mode}" = "sync" ]; then
         local sync_commit=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SHOW synchronous_commit\"" 2>/dev/null)
-        if [ "$sync_commit" = "off" ] || [ "$sync_commit" = "local" ]; then
-            ocf_log warn "CONFIGURATION WARNING: synchronous_commit='${sync_commit}' with rep_mode='sync'"
-            ocf_log warn "RECOMMENDED: synchronous_commit='on' or 'remote_write' or 'remote_apply' for synchronous replication"
-            ocf_log warn "FIX: Set 'synchronous_commit = on' in postgresql.conf"
-            warnings=$((warnings + 1))
-        else
-            ocf_log info "✓ synchronous_commit='${sync_commit}' (OK for sync mode)"
-        fi
+        check_synchronous_commit "$sync_commit" || warnings=$((warnings + 1))
     fi
 
     # 6. Check synchronous_standby_names
@@ -5604,10 +5618,11 @@ preserve_diverged() {
     if [ -n "$start" ] && [ -n "$rtli" ] && pg_tool_available "${OCF_RESKEY_pg_bindir}/pg_waldump"; then
         # pg_waldump stops with an error at the end of the WAL (its exit code
         # never helps); the records before that are complete
-        local dump records
-        dump=$(run_as_pguser "${OCF_RESKEY_pg_bindir}/pg_waldump" -p "${PGDATA}/pg_wal" -t "$rtli" -s "$start" 2>/dev/null)
-        records=$(grep -c '^rmgr: ' <<<"$dump")
-        commits=$(grep -c 'rmgr: Transaction .*desc: COMMIT' <<<"$dump")
+        # Counted in a pipe: the text is several times larger than the WAL
+        local records
+        read -r records commits < <(run_as_pguser "${OCF_RESKEY_pg_bindir}/pg_waldump" -p "${PGDATA}/pg_wal" -t "$rtli" -s "$start" 2>/dev/null |
+            awk '/^rmgr: /{r++} /^rmgr: Transaction .*desc: COMMIT/{c++} END{print r+0, c+0}')
+        records=${records:-0}; commits=${commits:-0}
         if [ -z "$slsn" ]; then
             ocf_log err "preserve_diverged: split point unknown (${out##*$'\n'}), ${commits} commit(s) counted from the record are only a lower bound"
             [ "$commits" = 0 ] && commits=unknown
@@ -5652,18 +5667,29 @@ preserve_diverged() {
     # As the PostgreSQL user: the parent directory is that user's, root must
     # not write through a link placed there. Free space after the copy: at
     # least the size of the data directory again (the standby keeps growing).
-    if [ -n "$need" ] && [ -n "$avail" ] && [ "$need" -le "$limit" ] && [ "$avail" -ge $((need * 2)) ]; then
+    # Tablespaces and a pg_wal elsewhere are links: the copy would point to the
+    # files of this node's live database, and starting it would destroy them.
+    local linked=""
+    [ -L "${PGDATA}/pg_wal" ] && linked="pg_wal is a link"
+    [ -n "$(find "${PGDATA}/pg_tblspc" -mindepth 1 -maxdepth 1 -type l 2>/dev/null | head -1)" ] && linked="the database has tablespaces"
+    if [ -n "$linked" ]; then
+        ocf_log err "SPLIT BRAIN: ${linked}, a copy of the data directory would share files with the live database: keeping only the WAL"
+    elif [ -n "$need" ] && [ -n "$avail" ] && [ "$need" -le "$limit" ] && [ "$avail" -ge $((need * 2)) ]; then
         tmp="${dest}.partial"
         # Flush the copy before the rename and the directory after it: the
         # record is cleared below, so the copy must survive a crash right away.
-        if run_as_pguser cp -a --reflink=auto -- "${PGDATA}" "${tmp}" && run_as_pguser sync -f -- "${tmp}" \
+        # At most a third of the operation's timeout: Pacemaker would stop the
+        # start, repeat it with the same result and ban the node.
+        local secs=$(( ${OCF_RESKEY_CRM_meta_timeout:-120000} / 3000 ))
+        [ "$secs" -ge 1 ] || secs=1
+        if run_as_pguser timeout "$secs" sh -c 'cp -a --reflink=auto -- "$1" "$2" && sync -f -- "$2"' sh "${PGDATA}" "${tmp}" \
             && run_as_pguser mv -T -- "${tmp}" "${dest}" && run_as_pguser sync -- "$(dirname "${dest}")"; then
             ocf_log err "SPLIT BRAIN: copy of the data directory kept in ${dest} (start it on its own to recover the rows; the agent never removes it)"
             clear_alone_record "handled by preserve_diverged"
             return 0
         fi
         run_as_pguser rm -rf -- "${tmp}"
-        ocf_log err "SPLIT BRAIN: copying the data directory to ${dest} failed"
+        ocf_log err "SPLIT BRAIN: copying the data directory to ${dest} failed or took longer than ${secs} s, keeping only the WAL"
     elif [ -n "$need" ] && [ "$need" -gt "$limit" ]; then
         ocf_log err "SPLIT BRAIN: data directory (${need} kB) above preserve_diverged_limit_mb, keeping only the WAL"
     else

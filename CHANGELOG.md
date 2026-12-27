@@ -22,7 +22,16 @@
   - **Disk usage:** the agent never removes copies. They hold all data outside every backup and deletion rule
     (GDPR); remove them once recovered and clear the attribute
     (`crm_attribute -N <node> -n pgtwin-diverged-commits -l forever -D`). Older copies are reported.
-  - Tests: `test/test-preserve-diverged.sh` (17 checks).
+  - No copy if the database has tablespaces or `pg_wal` is a link: the copy would share these files with the live
+    database, and starting it destroyed them (lab). Only the WAL is kept then.
+  - The copy gets at most a third of the operation's timeout; if it takes longer, only the WAL is kept.
+  - The commits are counted in a pipe (245 MB of WAL took 1.3 GB of memory in a shell variable).
+  - How to read the copy: "Rows kept after a split brain" in QUICKSTART.md. Test: `test/test-preserve-diverged.sh`.
+
+### Changed
+- `synchronous_commit=remote_write` with `rep_mode=sync` now gives a warning, and the recommendation is `on`. With
+  `remote_write` a commit is acknowledged before the standby has it on disk. Test: `test/test-synchronous-commit.sh`.
+- QUICKSTART.md: clear a move only when the VIP is up; what makes planned moves slower.
 
 ### Fixed
 - **A former primary that came back right after a failover could skip `pg_rewind`** (dmkif, 1.8.7). It asked the
