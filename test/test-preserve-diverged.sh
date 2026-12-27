@@ -15,6 +15,7 @@ done
 STORE=$(mktemp -d); trap 'rm -rf "$STORE"' EXIT
 OCF_RESKEY_pg_bindir="$STORE/bin"; OCF_RESKEY_pgport=5432; REMOTE_CONNINFO=
 PG_REWIND="$OCF_RESKEY_pg_bindir/pg_rewind"
+PG_CONTROLDATA=pg_controldata; PG_WALDUMP="$OCF_RESKEY_pg_bindir/pg_waldump"
 mkdir -p "$OCF_RESKEY_pg_bindir"
 : > "$OCF_RESKEY_pg_bindir/pg_waldump"; chmod +x "$OCF_RESKEY_pg_bindir/pg_waldump"
 pg_tool_available() { [ -x "$1" ]; }

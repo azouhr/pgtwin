@@ -13,7 +13,7 @@
 # published by the Open Source Initiative.
 
 Name:           pgtwin
-Version:        1.8.7
+Version:        1.8.8
 Release:        0
 Summary:        PostgreSQL 2-Node High Availability OCF Resource Agent
 License:        GPL-2.0-or-later
@@ -31,6 +31,12 @@ Requires:       bash
 Requires:       gawk
 Requires:       grep
 Requires:       util-linux
+# by file: the package names differ between distributions
+Requires:       /usr/bin/xmllint
+Requires:       /usr/bin/hostname
+Requires:       /usr/bin/pgrep
+Requires:       /usr/bin/ping
+Requires:       /usr/bin/getent
 
 # Build dependencies (minimal for noarch shell script)
 BuildRequires:  bash

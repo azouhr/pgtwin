@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # pgtwin-migrate - OCF Resource Agent for PostgreSQL Migration/Upgrade
-# Version: 2.1.2
+# Version: 2.1.3
 # Release Date: 2026-01-19
 # Status: EXPERIMENTAL - Not for production use without thorough testing
 #
@@ -148,7 +148,7 @@ pgtwin_migrate_meta_data() {
     cat <<END
 <?xml version="1.0"?>
 <!DOCTYPE resource-agent SYSTEM "ra-api-1.dtd">
-<resource-agent name="pgtwin-migrate" version="2.1.2">
+<resource-agent name="pgtwin-migrate" version="2.1.3">
 <version>1.0</version>
 
 <longdesc lang="en">
@@ -882,10 +882,8 @@ direction_slot_state() {
     out=$(PGPASSFILE="$pub_passfile" psql -h "$pub_host" -p "$OCF_RESKEY_pgport" \
         -U "$OCF_RESKEY_migration_dbuser" -d "$first_db" -Atq -c \
         "SELECT count(*) || ' ' || COALESCE(max(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 0)::bigint || ' ' || count(*) FILTER (WHERE confirmed_flush_lsn IS NULL OR confirmed_flush_lsn < ${tgt}) FROM pg_replication_slots WHERE slot_name IN (${names})" 2>/dev/null) || return 1
-    case "$out" in
-        [0-9]*" "[0-9-]*" "[0-9]*) echo "$n $out" ;;
-        *) return 1 ;;
-    esac
+    [[ "$out" =~ ^[0-9]+\ -?[0-9]+\ [0-9]+$ ]] || return 1
+    echo "$n $out"
 }
 
 get_replication_lag_to_cluster() {
@@ -1153,9 +1151,10 @@ check_replication_slot_availability_v2() {
         -c "SELECT count(*) FROM pg_replication_slots WHERE slot_name NOT LIKE 'pgtwin_migrate_%'" 2>/dev/null)
 
     # Handle empty values
-    max_slots=${max_slots:-10}
-    migration_slots=${migration_slots:-0}
-    other_slots=${other_slots:-0}
+    # (numbers only: shell arithmetic would run code hidden in a value)
+    [[ "$max_slots" =~ ^[0-9]+$ ]] || max_slots=10
+    [[ "$migration_slots" =~ ^[0-9]+$ ]] || migration_slots=0
+    [[ "$other_slots" =~ ^[0-9]+$ ]] || other_slots=0
 
     # Calculate available slots (excluding our existing migration slots which will be reused)
     local available=$((max_slots - other_slots))

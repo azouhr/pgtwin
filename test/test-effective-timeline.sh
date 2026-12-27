@@ -11,6 +11,7 @@ done
 STORE=$(mktemp -d); trap 'rm -rf "$STORE"' EXIT
 PGDATA="$STORE/data"; mkdir -p "$PGDATA/pg_wal"
 run_as_pguser() { "$@"; }
+PG_CONTROLDATA=pg_controldata
 ocf_log() { :; }
 # fake pg_controldata: FAKE_STATE, FAKE_TLI, FAKE_CKPT, FAKE_MINREC, FAKE_MINTLI
 pg_controldata() {

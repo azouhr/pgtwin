@@ -1,4 +1,16 @@
-## [Unreleased]
+## [1.8.8] - 2026-12-27
+
+Release notes: `releasenotes/RELEASE_v1.8.8.md`. With contributions by dmkif (PR #22, PR #23, `fix/promote-fenced-survivor`).
+
+### Security
+- **The PostgreSQL user could run commands as root** in two ways (any database superuser has the rights of that user):
+  - The background shell of pg_basebackup, which runs as root, contained the replication user and host from `.pgpass`
+    as part of its code. They are now passed as variables.
+  - Numbers read from state files in a directory of the PostgreSQL user went into shell arithmetic, which runs command
+    substitutions hidden in a value. They must now be digits (`is_uint`). pgtwin-migrate 2.1.3: the same for the
+    results of three queries.
+- **`fence_pgtwin` confirmed a node as dead that it had not been able to ask**: an address that does not resolve, or a
+  `ping` that does not work at all, counted as "no answer". Both now refuse the confirmation.
 
 ### Added
 - **A former primary keeps what it acknowledged alone after a split brain (`preserve_diverged`, default `true`).**
@@ -34,6 +46,14 @@
 - QUICKSTART.md: clear a move only when the VIP is up; what makes planned moves slower.
 
 ### Fixed
+- **A replication slot above 500 MB was dropped whatever `max_slot_wal_keep_size` said**, and the standby rebuilt: the
+  slot was compared with the size of the database `postgres` alone, usually a few MB. It is now the size of all
+  databases; the same for the disk space estimate before a first pg_basebackup. `bc` is no longer needed.
+- **Other distributions:** `pg_controldata` and one `psql` were called without `pg_bindir` (not in `PATH` with the
+  packages of postgresql.org); `.pgpass` was expected in `/var/lib/pgsql` instead of the home of the PostgreSQL user;
+  `crm_resource` and the container library had fixed paths. The package now requires `xmllint`, `hostname`, `pgrep`,
+  `ping` and `getent` by file, and `validate-all` checks for the tools.
+- `psql` runs with `-X`: a `.psqlrc` of the PostgreSQL user could change the output the agent reads.
 - **A former primary that came back right after a failover could skip `pg_rewind`** (dmkif, 1.8.7). It asked the
   new primary for the timeline of its last checkpoint. The first checkpoint after a promotion is spread over
   minutes, and until it was done the new primary reported the timeline it had left: both looked equal, the former

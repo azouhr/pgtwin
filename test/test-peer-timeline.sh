@@ -31,6 +31,7 @@ esac
 X
 chmod +x "$PSQL"
 run_as_pguser() { "$@"; }
+PG_CONTROLDATA=pg_controldata
 ocf_log() { :; }
 get_replication_user() { echo rep; }
 pg_tool_available() { true; }
