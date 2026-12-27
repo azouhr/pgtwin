@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import os
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 sys_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stallguard")
@@ -47,6 +48,22 @@ class Judge(unittest.TestCase):
         self.assertEqual(self.verdict(1, -2, clock_tolerance="5"), "ok")
 
 
+class ClockSource(unittest.TestCase):
+    def test_names(self):
+        for name, want in (("KVM virtual PTP\n", True), ("s390 Physical Clock\n", True),
+                           ("s390 STCKE Clock\n", False), ("e1000e-52:54:00:00:00:01\n", False)):
+            with self.subTest(name):
+                self.assertEqual(sg.host_clock_name(name), want)
+
+    def test_no_clock_is_refused(self):
+        with mock.patch.object(sg.Clocks, "_ptp", return_value=False), \
+             mock.patch.object(sg.Clocks, "_rtc", return_value=False):
+            for source in ("auto", "ptp", "rtc"):
+                with self.subTest(source), self.assertRaises(sg.ConfigError):
+                    sg.Clocks(source)
+            self.assertEqual(sg.Clocks("none").kind, "none")
+
+
 class Config(unittest.TestCase):
     def test_units(self):
         self.assertEqual(conf(timeout="30s")["timeout"], 30)
@@ -55,7 +72,7 @@ class Config(unittest.TestCase):
 
     def test_refused(self):
         for kw in ({"timeout": "x"}, {"timeout": "0"}, {"timeout": "nan"}, {"timeout": "2"},
-                   {"action": "halt"}, {"clock_backward": "yes"}):
+                   {"action": "halt"}, {"action": "reboot"}, {"clock_backward": "yes"}):
             with self.subTest(kw), self.assertRaises(sg.ConfigError):
                 conf(**kw)
 
@@ -64,6 +81,17 @@ class Config(unittest.TestCase):
             sg.validate(conf(interfaces="doesnotexist0"))
         with self.assertRaises(sg.ConfigError):
             sg.validate(conf(interfaces="lo"))
+
+    def test_wrong_value_does_not_fail_stop(self):
+        env = {"OCF_RESKEY_action": "reboot", "OCF_RESKEY_interfaces": "eth0"}
+        for action, want in (("stop", sg.OK), ("monitor", sg.OK), ("start", sg.ERR_CONFIGURED)):
+            with self.subTest(action), mock.patch.dict(os.environ, env), mock.patch.object(sg, "Nft"), \
+                 mock.patch.object(sg, "stop", return_value=sg.OK) as stop, \
+                 mock.patch.object(sg, "monitor", return_value=sg.OK), \
+                 mock.patch.object(sg, "log"), mock.patch.object(sys, "argv", ["stallguard", action]):
+                self.assertEqual(sg.main(), want)
+                if action == "stop":
+                    self.assertEqual(stop.call_args[0][0]["interfaces"], ["eth0"])
 
     def test_metadata(self):
         root = ET.fromstring(sg.METADATA.format(version=sg.VERSION, **sg.DEFAULTS).split("\n", 2)[2])

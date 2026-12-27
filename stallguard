@@ -54,8 +54,9 @@ It does not help when only the connection between the nodes is cut: both nodes
 are awake then and keep renewing.
 
 Needs nftables with netdev egress hooks (kernel 5.16 or newer), libnftables and
-python3. Virtual machines should offer the clock of their host (ptp_kvm or the
-emulated hardware clock); the hosts must be synchronized by NTP.
+python3. Virtual machines must offer the clock of their host (ptp_kvm, the
+physical clock on s390x, or the emulated hardware clock); the hosts must be
+synchronized by NTP.
 </longdesc>
 <shortdesc lang="en">Cuts off and resets a node after a stall</shortdesc>
 <parameters>
@@ -85,15 +86,15 @@ ring.
 </parameter>
 <parameter name="action">
 <longdesc lang="en">
-What follows the cut. reset: immediate reset through sysrq. reboot: orderly
-reboot, reset if it takes longer than 60 s. none: the node stays cut off,
+What follows the cut. reset: immediate reset through sysrq; what was not yet
+written to disk is lost, like in a power cut. none: the node stays cut off,
 Pacemaker and corosync are killed, and interfaces that are not cut accept only
 ssh, so that the node cannot fence others; it stays like that until a reboot.
 Other services keep running without network.
 </longdesc>
-<shortdesc lang="en">reset, reboot or none</shortdesc>
+<shortdesc lang="en">reset or none</shortdesc>
 <content type="select" default="{action}">
-<option value="reset"/><option value="reboot"/><option value="none"/>
+<option value="reset"/><option value="none"/>
 </content>
 </parameter>
 <parameter name="clock_tolerance">
@@ -117,8 +118,10 @@ This can hide a stall. ignore, warn (log it) or act (like a stall).
 </parameter>
 <parameter name="clock_source">
 <longdesc lang="en">
-Clock outside this node: ptp (host clock through ptp_kvm), rtc (hardware
-clock), none, or auto (ptp if there is one, otherwise rtc).
+Clock outside this node: ptp (host clock through ptp_kvm, on s390x the physical
+clock), rtc (hardware clock), or auto (ptp if there is one, otherwise rtc). If
+there is no such clock, the agent does not start. none: do without; a pause of
+the virtual machine is then not seen.
 </longdesc>
 <shortdesc lang="en">auto, ptp, rtc or none</shortdesc>
 <content type="select" default="{clock_source}">
@@ -210,7 +213,7 @@ def config(env=os.environ):
     c = {k: env.get("OCF_RESKEY_" + k, v) for k, v in DEFAULTS.items()}
     for k in ("timeout", "interval", "clock_tolerance"):
         c[k] = seconds(k, c[k])
-    for k, allowed in (("action", ("reset", "reboot", "none")),
+    for k, allowed in (("action", ("reset", "none")),
                        ("clock_backward", ("ignore", "warn", "act")),
                        ("clock_source", ("auto", "ptp", "rtc", "none"))):
         if c[k] not in allowed:
@@ -311,6 +314,19 @@ add rule inet {t}_lock outgoing udp sport {{ 68, 546 }} accept
 
 # --- clocks -----------------------------------------------------------------
 
+def host_clock_name(name):
+    """Does this PTP clock go on while the virtual machine is paused? Not the
+    clock of a network card, which has its own time, and not "s390 STCKE Clock",
+    which QEMU stops together with the machine."""
+    return "KVM" in name or name.strip() == "s390 Physical Clock"
+
+
+def load_clock_drivers():
+    # Always: a PTP clock that is already there may be that of a network card
+    for module in ("ptp_kvm", "ptp_s390"):
+        subprocess.run(["modprobe", "-q", module], check=False, stderr=subprocess.DEVNULL)
+
+
 class Clocks:
     """Guest clocks, and one clock that goes on while the machine is paused."""
 
@@ -320,14 +336,15 @@ class Clocks:
             self.kind = "ptp"
         elif source in ("auto", "rtc") and self._rtc():
             self.kind = "rtc"
-        if source in ("ptp", "rtc") and self.kind == "none":
-            raise ConfigError("clock_source=%s is not available" % source)
+        if source != "none" and self.kind == "none":
+            raise ConfigError("clock_source=%s: no clock outside this node found, a pause of the virtual machine "
+                              "would not be seen (clock_source=none accepts that)" % source)
 
     def _ptp(self):
         for d in sorted(glob.glob("/sys/class/ptp/ptp*")):
             try:
                 with open(d + "/clock_name") as f:
-                    if "KVM" not in f.read():
+                    if not host_clock_name(f.read()):
                         continue
                 self.fd = os.open("/dev/" + os.path.basename(d), os.O_RDONLY)
                 clock = (~self.fd << 3) | 3
@@ -445,12 +462,8 @@ def trip(nft, c, reason):
         return
     log("err", "%s: network cut (%s), %s" % (reason, " ".join(c["interfaces"]), c["action"]))
     record("%s %s, action %s" % (time.strftime("%F %T"), reason, c["action"]))
-    if c["action"] == "reboot":
-        try:
-            subprocess.Popen(["systemctl", "reboot"], stdin=subprocess.DEVNULL, start_new_session=True)
-            time.sleep(60)
-        except OSError:
-            pass
+    # No orderly reboot: Pacemaker would be alive meanwhile, miss the other node
+    # and fence it over any path that is not cut (SBD, BMC)
     sysrq_reset()
 
 
@@ -593,8 +606,13 @@ def start(c):
     if daemon_alive() and stop(c) != OK or leftover(c):
         return ERR_GENERIC
     os.makedirs(RUN, exist_ok=True)
-    if c["clock_source"] in ("auto", "ptp") and not glob.glob("/sys/class/ptp/ptp*"):
-        subprocess.run(["modprobe", "-q", "ptp_kvm"], check=False, stderr=subprocess.DEVNULL)
+    if c["clock_source"] in ("auto", "ptp"):
+        load_clock_drivers()
+    try:
+        Clocks(c["clock_source"])
+    except ConfigError as e:
+        log("err", str(e))
+        return ERR_INSTALLED  # this node only
     if os.path.exists(LAST):
         with open(LAST) as f:
             log("warn", "last time this node was cut off: " + f.read().strip())
@@ -672,7 +690,10 @@ def main():
             validate(c)
     except ConfigError as e:
         log("err", str(e))
-        return ERR_CONFIGURED
+        if action not in ("stop", "monitor", "status"):
+            return ERR_CONFIGURED
+        # A wrong value must not get the node fenced for a failed stop
+        c = config({k: v for k, v in os.environ.items() if k == "OCF_RESKEY_interfaces"})
     try:
         Nft()
     except OSError as e:
