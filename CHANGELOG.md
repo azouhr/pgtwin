@@ -47,6 +47,10 @@
   pooled connection: move 6.7-7.2 s in 8 of 8 runs (gap equals the time until the new primary is writable),
   standby 6.0-11.7 s in 4 runs, 0 acknowledged rows lost.
 - New unit tests `test/test-handover.sh` and `test/test-tickle.sh`.
+- The checks of the standby start are skipped only in a switchover, not when a stale primary is demoted.
+- QUICKSTART "Client connections: set a keepalive": long-lived connections could hang for two hours after a
+  switchover. The tickle ACKs do not reliably prevent it (packet loss, stateful firewalls); a keepalive in the
+  client does.
 
 ## [1.8.7] - 2026-12-08
 

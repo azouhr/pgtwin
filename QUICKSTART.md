@@ -1129,7 +1129,7 @@ Before deploying to production, verify:
     stays on the other ring (`corosync-cfgtool -s`)
   - Replication lag monitored (<1 second normal)
   - VIP migration verified
-  - Client reconnection tested
+  - Client reconnection tested, with long-lived connections (see "Client connections: set a keepalive")
 
 - ☑ **Monitoring**
   - Cluster status monitoring configured
@@ -1160,6 +1160,39 @@ The standby switches its `primary_conninfo` with its next monitor (reload, the w
 cannot authenticate afterwards it is handled like any standby that cannot stream (stopped, see the monitoring
 items above). To remove the parameter use `crm resource param postgres-db delete conn_require_auth` in the same
 procedure.
+
+### Client connections: set a keepalive
+
+**Every client with a long-lived connection (pools, k3s/kine) needs a TCP keepalive.** When the VIP moves, the old
+primary can no longer tell its clients that their connection has ended. A client that waits for an answer at that
+moment has nothing to send, so TCP does not notice either: with the usual defaults it hangs for two hours. With a
+keepalive the client asks, the new primary does not know the connection and resets it, and the client reconnects.
+
+For libpq clients, in the connection string:
+
+```
+keepalives_idle=2 keepalives_interval=1 keepalives_count=3 tcp_user_timeout=5000 connect_timeout=2
+```
+
+`tcp_user_timeout` (ms) covers the other case, a client whose request is still unanswered at TCP level. For
+clients without such options, `net.ipv4.tcp_keepalive_time`, `_intvl` and `_probes` on the client machine set the
+defaults for every connection that uses keepalive at all (not tested here).
+
+Lab, planned switchover, 20 connections with one insert every 0.1 s, one or two runs each (2026-12-27):
+
+| | hung until the end of the test (about 28 s) | back after |
+|---|---|---|
+| libpq defaults | 15 of 20 | 9 to 14 s |
+| with the settings above | 0 of 20 | 7.5 to 7.9 s |
+| defaults, 20% packet loss | 8 of 20 | up to 18 s |
+| settings above, 20% packet loss | 0 of 20 | 10 s on average, up to 18 s |
+
+pgtwin also sends a wake-up packet (tickle ACK) to the clients of the old primary. It is a second chance, not a
+replacement: it can get lost, and a stateful firewall in between drops it.
+
+Stopping the VIP only after the demote lets the old primary close its connections itself. It is not recommended:
+clients reconnect to the restarted standby in between, the switchover took 13 to 14 s instead of 8 s without packet
+loss, and with packet loss a client still hung.
 
 ### Quorum in a two-node cluster
 
