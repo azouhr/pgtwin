@@ -29,9 +29,28 @@ eval "$(sed -n '/^    BB_HOST=/,/^    " >&/p' pgtwin)"; wait
 grep -qxF "[$rep_user]" "$T/args" && grep -qxF "[$primary_host]" "$T/args" && ok "pg_basebackup shell: arguments complete" || bad "pg_basebackup shell: arguments changed"
 [ "$(cat "$rc_file")" = 0 ] && grep -q -- '--resource db --node n1 --cleanup' "$T/cleanup" && ok "pg_basebackup shell: result and cleanup" || bad "pg_basebackup shell: result or cleanup missing"
 
-# No tool of PostgreSQL by bare name, no psql that reads start-up files
-! grep -nE 'run_as_pguser (env .* )?(psql|pg_[a-z]+) ' pgtwin && ok "PostgreSQL tools from pg_bindir" || bad "PostgreSQL tool by bare name"
-! grep -nE '\$\{PSQL\} ([^-]|-[^X])' pgtwin && ok "psql always with -X" || bad "psql without -X"
+# No tool of PostgreSQL by bare name; queries only through sql_local and sql_remote
+! grep -nE '(run_as_pguser|pg_tool_available) (env .* )?(psql|pg_[a-z]+)' pgtwin && ok "PostgreSQL tools from pg_bindir" || bad "PostgreSQL tool by bare name"
+[ "$(grep -c '"${PSQL}" -X ' pgtwin)" = 2 ] && [ "$(grep -v '^ *#' pgtwin | grep -c 'PSQL}')" = 4 ] && ok "queries only in sql_local and sql_remote" || bad "psql called outside of sql_local and sql_remote"
+[ "$(grep -v '^ *#' pgtwin | grep -cF '${OCF_RESKEY_container_mode}"')" = 1 ] && ok "container mode decided in one place" || bad "container_mode compared outside of container_mode_on"
+
+# The shared functions: a query arrives as one argument whatever it contains
+for f in container_mode_on sql_local sql_remote node_app_name controldata controldata_field standby_conninfo write_standby_conf; do eval "$(fn $f)"; done
+eval "$(fn is_container_mode pgtwin-container-lib.sh)"
+printf '#!/bin/sh\necho "T=$PGCONNECT_TIMEOUT A=$A" > "$T/args"; for a; do echo "[$a]"; done >> "$T/args"\n' > "$T/bin/psql"
+printf '#!/bin/sh\necho "Database cluster state:               shut down"\necho "Latest checkpoint'"'"'s TimeLineID:       7"\n' > "$T/bin/pg_controldata"; chmod +x "$T"/bin/*
+run_as_pguser() { "$@"; }; PSQL=$T/bin/psql PG_CONTROLDATA=$T/bin/pg_controldata PGCONNECT_TIMEOUT=5; export PGCONNECT_TIMEOUT
+q='SELECT '"'"'$(touch $T/pwned)`touch $T/pwned`"\$'"'"
+sql_local "$q" -F x; grep -qxF "[$q]" "$T/args" && grep -qxF "[-F]" "$T/args" && [ ! -e "$T/pwned" ] && ok "sql_local: query unchanged" || bad "sql_local: query changed"
+sql_remote h1 rep "$q" 2; grep -qxF "[$q]" "$T/args" && grep -qx "T=2 A=b" "$T/args" && grep -qxF "[rep]" "$T/args" && ok "sql_remote: query, user, timeout, authentication" || bad "sql_remote: wrong call"
+sql_remote h1 "" "$q"; grep -qx "T=5 A=b" "$T/args" && ! grep -qxF "[-U]" "$T/args" && ok "sql_remote: without user, default timeout" || bad "sql_remote: wrong defaults"
+for v in true yes 1 on false no 0 "" x; do OCF_RESKEY_container_mode=$v; container_mode_on; a=$?; is_container_mode; [ $a = $? ] || bad "container_mode=$v: agent and library disagree"; done
+[ "$(node_app_name pg-b.example.com)" = pg_b ] && ok "node_app_name" || bad "node_app_name"
+[ "$(controldata_field "Database cluster state")" = "shut down" ] && [ "$(controldata_field "Latest checkpoint's TimeLineID" "$(controldata)")" = 7 ] && ok "controldata_field" || bad "controldata_field"
+ensure_pgpass() { PGPASS_FILE=/h/.pgpass; }; get_application_name() { APPLICATION_NAME=pg_a; }; pgtwin_pguser_chmod() { chmod "$@"; }
+REMOTE_CONNINFO=" require_auth=scram-sha-256"; mkdir "$PGDATA"; write_standby_conf 10.0.0.2 rep
+grep -qxF "primary_conninfo = 'host=10.0.0.2 port=5432 user=rep application_name=pg_a sslmode=prefer passfile=/h/.pgpass require_auth=scram-sha-256'" "$PGDATA/postgresql.auto.conf" && grep -qx "primary_slot_name = 's'" "$PGDATA/postgresql.auto.conf" && [ -e "$PGDATA/standby.signal" ] && [ "$(stat -c %a "$PGDATA/postgresql.auto.conf")" = 600 ] && ok "write_standby_conf" || bad "write_standby_conf"
+ensure_pgpass() { return 1; }; standby_conninfo h rep | grep -q passfile && bad "passfile without a file" || ok "standby_conninfo without .pgpass"
 
 # fence_pgtwin: nothing is confirmed that could not be asked
 for t in crm_node corosync-cmapctl logger sleep; do printf '#!/bin/sh\nexit 0\n' > "$T/bin/$t"; done

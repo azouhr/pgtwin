@@ -41,6 +41,10 @@ Release notes: `releasenotes/RELEASE_v1.8.8.md`. With contributions by dmkif (PR
   - How to read the copy: "Rows kept after a split brain" in QUICKSTART.md. Test: `test/test-preserve-diverged.sh`.
 
 ### Changed
+- **Repeated code in `pgtwin` moved into functions.** All queries go through `sql_local` and `sql_remote` (about 70
+  places), without a shell in between: one process less per query and no nested quoting. Also `controldata_field`,
+  `write_standby_conf` (three copies of the standby configuration), `node_app_name`, `container_mode_on`,
+  `estimate_size_from_primary`, `parameters_valid`, `stop_container`. Local queries always use the database `postgres`.
 - `synchronous_commit=remote_write` with `rep_mode=sync` now gives a warning, and the recommendation is `on`. With
   `remote_write` a commit is acknowledged before the standby has it on disk. Test: `test/test-synchronous-commit.sh`.
 - QUICKSTART.md: clear a move only when the VIP is up; what makes planned moves slower.
@@ -53,6 +57,13 @@ Release notes: `releasenotes/RELEASE_v1.8.8.md`. With contributions by dmkif (PR
   packages of postgresql.org); `.pgpass` was expected in `/var/lib/pgsql` instead of the home of the PostgreSQL user;
   `crm_resource` and the container library had fixed paths. The package now requires `xmllint`, `hostname`, `pgrep`,
   `ping` and `getent` by file, and `validate-all` checks for the tools.
+- Found while merging the copies:
+  - The divergence checks at start and demote were skipped without a message if `pg_controldata` is not in `PATH`.
+  - A demote wrote the parameter `pgpassfile` into `primary_conninfo`, not the copy that the PostgreSQL user can read.
+    It now also fails if the standby configuration cannot be written.
+  - The search for a primary in `node_list` before a demote asked without the replication user and never got an answer.
+  - `container_mode=yes` was taken as "off" when the container is started and stopped; `1` and `on` everywhere in the
+    agent. All four now mean the same as `true`.
 - `psql` runs with `-X`: a `.psqlrc` of the PostgreSQL user could change the output the agent reads.
 - **A former primary that came back right after a failover could skip `pg_rewind`** (dmkif, 1.8.7). It asked the
   new primary for the timeline of its last checkpoint. The first checkpoint after a promotion is spread over

@@ -74,6 +74,10 @@ Clear a `crm resource move` only once the VIP runs on the new node.
 PostgreSQL tools are always taken from `pg_bindir`, `.pgpass` from the home of the PostgreSQL user, and `bc` is no longer
 needed. Tested on openSUSE only.
 
+Repeated code in the agent was moved into functions (all queries, the standby configuration, `pg_controldata`, container
+mode). This showed a few more errors, among them: the divergence checks were skipped without a message if
+`pg_controldata` is not in `PATH`, and `container_mode=yes` worked only in part. List: CHANGELOG.md.
+
 ## 7. Lab tests (PG17 pair in a four-node cluster, bare metal, SELinux enforcing)
 
 | Test | Result |
@@ -89,7 +93,9 @@ needed. Tested on openSUSE only.
 | `test-pgtwin-ha-suite.sh` | 12 of 12 |
 | Unit tests (`test/test-*.sh`) | pass |
 
-Not tested: container mode, pgtwin-migrate with this version, a network partition of the running pair with
+Container mode was only tried on a single node outside the cluster (start, monitor, promote, demote, stop).
+
+Not tested: container mode as a pair, pgtwin-migrate with this version, a network partition of the running pair with
 `preserve_diverged` (dmkif tested that with the version of the pull request).
 
 ## Upgrade notes

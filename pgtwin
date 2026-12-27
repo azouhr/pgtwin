@@ -45,6 +45,15 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:$PATH
 : ${OCF_FUNCTIONS_DIR=${OCF_ROOT}/lib/heartbeat}
 . ${OCF_FUNCTIONS_DIR}/ocf-shellfuncs
 
+# True in container mode (the same values as is_container_mode of
+# pgtwin-container-lib.sh, which may not be installed)
+container_mode_on() {
+    case "${OCF_RESKEY_container_mode}" in
+        true|yes|1|on) return 0 ;;
+    esac
+    return 1
+}
+
 # Helper function to run commands as PostgreSQL user
 # Uses setpriv instead of runuser to avoid PAM session logging noise.
 # Container mode: every PostgreSQL command of the agent goes through here and
@@ -52,7 +61,7 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:$PATH
 # 1.8.6 these commands ran on the host while the monitor looked for the
 # postmaster in the container.
 run_as_pguser() {
-    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+    if container_mode_on; then
         if ! type pgtwin_container_exec_as_pguser >/dev/null 2>&1; then
             ocf_log err "Container mode needs ${OCF_FUNCTIONS_DIR}/pgtwin-container-lib.sh"
             return 1
@@ -103,7 +112,7 @@ pg_tool_available() {
         /*) check="test -x '$tool'" ;;
         *) check="command -v '$tool' >/dev/null 2>&1" ;;
     esac
-    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+    if container_mode_on; then
         run_as_pguser sh -c "$check" 2>/dev/null
         return $?
     fi
@@ -372,6 +381,56 @@ if [ -n "${OCF_RESKEY_conn_require_auth}" ]; then
     REMOTE_PGENV="PGREQUIREAUTH=${OCF_RESKEY_conn_require_auth}"
     REMOTE_CONNINFO=" require_auth=${OCF_RESKEY_conn_require_auth}"
 fi
+
+# Every query of the agent goes through sql_local or sql_remote: as the
+# PostgreSQL user, with the psql of pg_bindir, without start-up files (-X), and
+# without a shell in between, so a query needs no extra quoting. Output is
+# unaligned and without headers (-At).
+#
+# sql_local <query> [<psql option>...]: this node, through the socket. Errors of
+# psql are not shown; the exit code tells.
+sql_local() {
+    local query="$1"
+    shift
+    run_as_pguser "${PSQL}" -X -p "${OCF_RESKEY_pgport}" -d postgres "$@" -Atc "$query" 2>/dev/null
+}
+
+# sql_remote <host> <user> <query> [<connect timeout in s>]: another node or the
+# VIP, with the authentication that conn_require_auth demands. The caller
+# decides what happens to stderr.
+sql_remote() {
+    run_as_pguser env ${REMOTE_PGENV} PGCONNECT_TIMEOUT="${4:-${PGCONNECT_TIMEOUT}}" "${PSQL}" -X \
+        -h "$1" -p "${OCF_RESKEY_pgport}" ${2:+-U "$2"} -d postgres -Atc "$3"
+}
+
+# set_sync_names <value>: change synchronous_standby_names and reload
+set_sync_names() {
+    sql_local "ALTER SYSTEM SET synchronous_standby_names = '$1'" >/dev/null && \
+        sql_local "SELECT pg_reload_conf()" >/dev/null
+}
+
+# True if a synchronous standby with this application_name streams from here
+sync_standby_streams() {
+    [ "$(sql_local "SELECT count(*) FROM pg_stat_replication WHERE application_name = '$1' AND state = 'streaming' AND sync_state IN ('sync', 'quorum')")" -gt 0 ] 2>/dev/null
+}
+
+# The application_name a node replicates with: its short name, hyphens replaced
+node_app_name() {
+    local name="${1%%.*}"
+    echo "${name//-/_}"
+}
+
+# controldata: output of pg_controldata for PGDATA
+# controldata_field <name> [<output of controldata>]: one value of it
+controldata() {
+    run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null
+}
+
+controldata_field() {
+    local cd
+    if [ $# -gt 1 ]; then cd="$2"; else cd=$(controldata); fi
+    sed -n "s/^$1: *//p" <<< "$cd"
+}
 
 #######################################################################
 
@@ -865,7 +924,7 @@ get_application_name() {
         APPLICATION_NAME="${OCF_RESKEY_application_name}"
     else
         # Fallback to hostname, but sanitize it (replace hyphens with underscores)
-        APPLICATION_NAME=$(hostname -s | tr '-' '_')
+        APPLICATION_NAME=$(node_app_name "$(hostname -s)")
     fi
 }
 
@@ -896,6 +955,10 @@ get_application_name() {
 # attribute: it must survive a reboot of either node.
 unsynced_attr() { echo "pgtwin-unsynced-${OCF_RESOURCE_INSTANCE%%:*}"; }
 
+clear_unsynced() {
+    crm_attribute -N "$1" -n "$(unsynced_attr)" -l forever -D >/dev/null 2>&1
+}
+
 node_unsynced_since() {
     crm_attribute -N "$1" -n "$(unsynced_attr)" -l forever -G -q 2>/dev/null
 }
@@ -918,7 +981,7 @@ record_alone_start() {
         ocf_log err "Cannot use ${PGTWIN_ROOT_STATE} (must be a directory of root): keeping synchronous replication"
         return 1
     fi
-    res=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT pg_walfile_name(l) || ' ' || l FROM pg_current_wal_lsn() l\"" 2>/dev/null)
+    res=$(sql_local "SELECT pg_walfile_name(l) || ' ' || l FROM pg_current_wal_lsn() l")
     walfile=${res%% *}; lsn=${res##* }
     case "$walfile:$lsn" in
         [0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]*:*/*) ;;
@@ -977,13 +1040,12 @@ mark_peer_unsynced() {
 # Primary: remove the record on this node itself once the peer ($1 =
 # application_name) streams from it as synchronous standby (see the caller).
 clear_own_unsynced_if_peer_follows() {
-    local app="$1" me since n
+    local app="$1" me since
     me=$(get_cluster_node_name)
     since=$(node_attr "$me" "$(unsynced_attr)" forever)
     [ -n "$since" ] || return 0
-    n=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum')\"" 2>/dev/null)
-    [ "$n" -gt 0 ] 2>/dev/null || return 0
-    crm_attribute -N "$me" -n "$(unsynced_attr)" -l forever -D >/dev/null 2>&1
+    sync_standby_streams "$app" || return 0
+    clear_unsynced "$me"
     ocf_log info "This primary carried $(unsynced_attr) (since ${since}, set by the peer while both were primary); the peer now follows it as synchronous standby, the record is void: removed"
     return 0
 }
@@ -992,7 +1054,7 @@ clear_peer_unsynced_if_synced() {
     local peer app target_file target done_sql res i
     peer=$(pgtwin_peer)
     [ -n "$peer" ] || return 0
-    app=$(echo "${peer%%.*}" | tr '-' '_')
+    app=$(node_app_name "$peer")
 
     # A record on THIS node, left by the peer while both were primary (full
     # partition): it says this node may miss commits the peer acknowledged. Once
@@ -1005,15 +1067,12 @@ clear_peer_unsynced_if_synced() {
     # The local record of acknowledging alone: void once the peer streams from
     # this node as synchronous standby (state streaming = caught up), also when
     # the CIB marker got lost in a partition
-    if [ -e "$(alone_record_file)" ]; then
-        res=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum')\"" 2>/dev/null)
-        [ "$res" -gt 0 ] 2>/dev/null && clear_alone_record
-    fi
+    [ -e "$(alone_record_file)" ] && sync_standby_streams "$app" && clear_alone_record
 
     [ -n "$(node_attr "$peer" "$(unsynced_attr)" forever)" ] || return 0
     target_file="$(dirname "${PGDATA}")/.pgtwin_unsynced_target"
     if [ ! -s "$target_file" ]; then
-        res=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT pg_current_wal_lsn() FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum') LIMIT 1\"" 2>/dev/null)
+        res=$(sql_local "SELECT pg_current_wal_lsn() FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum') LIMIT 1")
         case "$res" in
             */*) echo "$res" | pgtwin_write "$target_file" ;;
             *) return 0 ;;
@@ -1024,10 +1083,10 @@ clear_peer_unsynced_if_synced() {
     target=$(cat "$target_file")
     for i in 1 2 3 4 5; do
         done_sql="SELECT CASE WHEN count(*) = 0 THEN 'gone' WHEN bool_or(pg_wal_lsn_diff(flush_lsn, '${target}') >= 0) THEN 'done' ELSE 'wait' END FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum')"
-        res=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"${done_sql}\"" 2>/dev/null)
+        res=$(sql_local "$done_sql")
         case "$res" in
             done)
-                crm_attribute -N "$peer" -n "$(unsynced_attr)" -l forever -D >/dev/null 2>&1
+                clear_unsynced "$peer"
                 rm -f "$target_file"
                 clear_alone_record
                 ocf_log info "${peer} is in sync again (flushed past ${target}): removed $(unsynced_attr), it is a promotion candidate again"
@@ -1051,16 +1110,16 @@ clear_peer_unsynced_after_clean_stop() {
     peer=$(pgtwin_peer)
     [ -n "$peer" ] || return 0
     [ -n "$(node_unsynced_since "$peer")" ] || return 0
-    cd=$(run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null)
-    echo "$cd" | grep -qE '^Database cluster state: +shut down$' || return 0
-    ckpt=$(echo "$cd" | sed -n 's/^Latest checkpoint location: *//p')
+    cd=$(controldata)
+    [ "$(controldata_field "Database cluster state" "$cd")" = "shut down" ] || return 0
+    ckpt=$(controldata_field "Latest checkpoint location" "$cd")
     case "$ckpt" in */*) ;; *) return 0 ;; esac
     peer_host=$(resolve_cluster_node_to_hostname "$peer") || return 0
     rep_user=$(get_replication_user 2>/dev/null)
     [ -n "$rep_user" ] || return 0
-    ok=$(run_as_pguser sh -c "${REMOTE_PGENV} PGCONNECT_TIMEOUT=3 ${PSQL} -X -h ${peer_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \"SELECT pg_is_in_recovery() AND pg_wal_lsn_diff(pg_last_wal_receive_lsn(), '${ckpt}') > 0\"" 2>/dev/null)
+    ok=$(sql_remote "${peer_host}" "${rep_user}" "SELECT pg_is_in_recovery() AND pg_wal_lsn_diff(pg_last_wal_receive_lsn(), '${ckpt}') > 0" 3 2>/dev/null)
     if [ "$ok" = "t" ]; then
-        crm_attribute -N "$peer" -n "$(unsynced_attr)" -l forever -D >/dev/null 2>&1
+        clear_unsynced "$peer"
         rm -f "$(dirname "${PGDATA}")/.pgtwin_unsynced_target"
         clear_alone_record
         ocf_log info "${peer} received all WAL up to this node's shutdown checkpoint ${ckpt}: removed $(unsynced_attr)"
@@ -1117,13 +1176,13 @@ HANDOVER_MAX_AGE=120
 handover_publish() {
     local cd tli ckpt me value i
     command -v attrd_updater >/dev/null 2>&1 || return 1
-    cd=$(run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null)
-    if ! echo "$cd" | grep -qE '^Database cluster state: +shut down$'; then
+    cd=$(controldata)
+    if [ "$(controldata_field "Database cluster state" "$cd")" != "shut down" ]; then
         ocf_log info "handover: PostgreSQL did not shut down cleanly, no handover record (the peer uses the full promotion checks)"
         return 1
     fi
-    ckpt=$(echo "$cd" | sed -n 's/^Latest checkpoint location: *//p')
-    tli=$(echo "$cd" | sed -n "s/^Latest checkpoint's TimeLineID: *//p")
+    ckpt=$(controldata_field "Latest checkpoint location" "$cd")
+    tli=$(controldata_field "Latest checkpoint's TimeLineID" "$cd")
     case "$ckpt" in [0-9A-Fa-f]*/[0-9A-Fa-f]*) ;; *) return 1 ;; esac
     case "$tli" in ""|*[!0-9]*) return 1 ;; esac
     me=$(get_cluster_node_name)
@@ -1167,7 +1226,7 @@ handover_complete() {
         ocf_log info "handover: ${peer} shut down on timeline ${tli}, this node is on timeline ${l_tli}: full promotion checks"
         return 1
     fi
-    ok=$(run_as_pguser ${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc "SELECT pg_is_in_recovery() AND pg_wal_lsn_diff(coalesce(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '${ckpt}') > 0" 2>/dev/null)
+    ok=$(sql_local "SELECT pg_is_in_recovery() AND pg_wal_lsn_diff(coalesce(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '${ckpt}') > 0")
     if [ "$ok" != "t" ]; then
         ocf_log info "handover: this node has not received WAL past the shutdown checkpoint ${ckpt} of ${peer}: full promotion checks"
         return 1
@@ -1595,7 +1654,7 @@ peer_recovery_state() {
 #                  server (or at least its host) is alive, so this is never
 #                  proof that the peer is gone.
 peer_probe() {
-    local peer="$1" peer_host rep_user opts="" out err rc errf cache r
+    local peer="$1" cache r
     # One probe per agent run: rule 2 and rule 1a both ask within the same
     # monitor, and against a dead host every probe costs the connect timeout
     # (the private temp directory is shared by command substitutions)
@@ -1614,12 +1673,11 @@ peer_probe() {
 }
 
 peer_probe_once() {
-    local peer="$1" peer_host rep_user opts="" out err rc errf
+    local peer="$1" peer_host rep_user out err rc errf
     peer_host=$(resolve_cluster_node_to_hostname "$peer")
     rep_user=$(get_replication_user 2>/dev/null)
-    [ -n "$rep_user" ] && opts="-U ${rep_user} -d postgres"
     errf=$(pgtwin_mktemp probe-err) || errf=/dev/null
-    out=$(run_as_pguser sh -c "${REMOTE_PGENV} PGCONNECT_TIMEOUT=2 ${PSQL} -X -h ${peer_host} -p ${OCF_RESKEY_pgport} ${opts} -Atc \"SELECT pg_is_in_recovery()\"" 2>"$errf")
+    out=$(sql_remote "${peer_host}" "${rep_user}" "SELECT pg_is_in_recovery()" 2 2>"$errf")
     rc=$?
     err=""
     [ "$errf" != /dev/null ] && { err=$(tr '\n' ' ' < "$errf"); rm -f "$errf"; }
@@ -1822,8 +1880,7 @@ get_safe_synchronous_standby_names() {
     if [ -n "${PGLOCAL_AT:-}" ]; then
         connected_standbys="$PGLOCAL_STREAMING"
     else
-        connected_standbys=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \
-            \"SELECT application_name FROM pg_stat_replication WHERE state = 'streaming'\"" 2>/dev/null)
+        connected_standbys=$(sql_local "SELECT application_name FROM pg_stat_replication WHERE state = 'streaming'")
     fi
 
     if [ -z "$connected_standbys" ]; then
@@ -1850,7 +1907,7 @@ get_safe_synchronous_standby_names() {
         # underscores (get_application_name), so "pg-b" connects as "pg_b".
         # Compare and list the application_name, not the node name; otherwise every
         # hyphenated node name falls back to '*' and logs a mismatch warning each monitor.
-        local expected_app=$(echo "$expected_short" | tr '-' '_')
+        local expected_app=$(node_app_name "$expected")
 
         # Check if this expected standby is actually connected and streaming
         # Compare using short hostname since PostgreSQL application_name uses hostname not FQDN
@@ -1920,7 +1977,7 @@ update_application_name_in_config() {
 
     # Set application_name using ALTER SYSTEM
     ocf_log info "Configuring application_name='${app_name}' using ALTER SYSTEM"
-    run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"ALTER SYSTEM SET application_name = '${app_name}'\"" >/dev/null 2>&1
+    sql_local "ALTER SYSTEM SET application_name = '${app_name}'" >/dev/null
 
     if [ $? -ne 0 ]; then
         ocf_log warn "Failed to set application_name using ALTER SYSTEM"
@@ -1930,7 +1987,7 @@ update_application_name_in_config() {
     # BUG FIX v1.6.18: Configure synchronous_standby_names based on cluster topology + connection state
     # If this is a promoted instance with rep_mode=sync, configure synchronous_standby_names
     if pgsql_is_promoted && [ "${OCF_RESKEY_rep_mode}" = "sync" ]; then
-        local current_sync=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW synchronous_standby_names\"" 2>/dev/null)
+        local current_sync=$(sql_local "SHOW synchronous_standby_names")
 
         # Check if admin has set advanced syntax (FIRST, ANY) - preserve it
         if echo "$current_sync" | grep -qE '^FIRST |^ANY '; then
@@ -1957,8 +2014,7 @@ update_application_name_in_config() {
                 ocf_log info "Current: '$current_sync'"
                 ocf_log info "New: '$safe_sync'"
 
-                run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \
-                    \"ALTER SYSTEM SET synchronous_standby_names = '${safe_sync}'\"" >/dev/null 2>&1
+                sql_local "ALTER SYSTEM SET synchronous_standby_names = '${safe_sync}'" >/dev/null
 
                 if [ $? -eq 0 ]; then
                     ocf_log info "Synchronous replication configured: synchronous_standby_names='${safe_sync}'"
@@ -1973,7 +2029,7 @@ update_application_name_in_config() {
     fi
 
     # Reload configuration to apply changes
-    run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"SELECT pg_reload_conf()\"" >/dev/null 2>&1
+    sql_local "SELECT pg_reload_conf()" >/dev/null
 
     if [ $? -eq 0 ]; then
         ocf_log debug "PostgreSQL configuration reloaded successfully"
@@ -2084,7 +2140,7 @@ pgtwin_read_local() {
     unset PGLOCAL_AT PGLOCAL_RECOVERY PGLOCAL_TLI PGLOCAL_SYNC_NAMES PGLOCAL_SLOT_MB PGLOCAL_N_SYNC \
           PGLOCAL_N_STREAMING PGLOCAL_STREAMING PGLOCAL_ARCHIVE_MODE PGLOCAL_ARCHIVE_FAILED \
           PGLOCAL_ARCHIVE_LAST PGLOCAL_WALRECEIVER PGLOCAL_SLOT_STATE
-    row=$(run_as_pguser ${PSQL} -X -p ${OCF_RESKEY_pgport} -At -F "$sep" -c "SELECT pg_is_in_recovery(),
+    row=$(sql_local "SELECT pg_is_in_recovery(),
         ${PRIMARY_TIMELINE_SQL},
         current_setting('synchronous_standby_names'),
         CASE WHEN NOT pg_is_in_recovery() THEN (SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) / 1024 / 1024 FROM pg_replication_slots WHERE slot_name = '${slot}') END,
@@ -2096,7 +2152,7 @@ pgtwin_read_local() {
         (SELECT last_failed_time FROM pg_stat_archiver),
         (SELECT status FROM pg_stat_wal_receiver LIMIT 1),
         CASE WHEN pg_is_in_recovery() THEN (${STANDBY_SLOT_SQL//@SLOT@/$slot}) END,
-        'end'" 2>/dev/null) || return 1
+        'end'" -F "$sep") || return 1
     case "$row" in [tf]"$sep"*"$sep"end) ;; *) return 1 ;; esac
     IFS="$sep" read -r PGLOCAL_RECOVERY PGLOCAL_TLI PGLOCAL_SYNC_NAMES PGLOCAL_SLOT_MB PGLOCAL_N_SYNC \
         PGLOCAL_N_STREAMING PGLOCAL_STREAMING PGLOCAL_ARCHIVE_MODE PGLOCAL_ARCHIVE_FAILED \
@@ -2229,6 +2285,20 @@ get_replication_host() {
     echo "$rep_host"
 }
 
+# estimate_size_from_primary <host>: MB a copy of the primary needs (all
+# databases plus 20% for WAL, logs, temporary files; 1024 if it does not answer)
+estimate_size_from_primary() {
+    local bytes mb=1024
+    bytes=$(sql_remote "$1" "$(get_replication_user)" "SELECT sum(pg_database_size(oid)) FROM pg_database" 2>/dev/null)
+    if is_uint "$bytes" && [ "$bytes" -gt 0 ]; then
+        mb=$((bytes / 1024 / 1024 * 120 / 100))
+        ocf_log info "Estimated disk usage from primary DB size + 20% overhead: ${mb}MB"
+    else
+        ocf_log warn "Using default estimate of 1GB for disk usage"
+    fi
+    echo "$mb"
+}
+
 # Check disk space before pg_basebackup
 # Uses actual disk usage (including logs, temp files, etc.) instead of pg_database_size
 check_disk_space_for_basebackup() {
@@ -2251,32 +2321,12 @@ check_disk_space_for_basebackup() {
         else
             # Fallback: try to get from primary
             ocf_log warn "Could not determine local disk usage, querying primary database size"
-            local db_size_bytes=$(run_as_pguser sh -c "${REMOTE_PGENV} ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} -U $(get_replication_user) -d postgres -Atc \"SELECT sum(pg_database_size(oid)) FROM pg_database\"" 2>/dev/null)
-
-            if [ -n "$db_size_bytes" ] && [ "$db_size_bytes" -gt 0 ]; then
-                actual_disk_usage_mb=$((db_size_bytes / 1024 / 1024))
-                # Add 20% overhead for WAL, logs, temp files
-                actual_disk_usage_mb=$((actual_disk_usage_mb * 120 / 100))
-                ocf_log info "Estimated disk usage from primary DB size + 20% overhead: ${actual_disk_usage_mb}MB"
-            else
-                # Last resort: default estimate
-                actual_disk_usage_mb=1024
-                ocf_log warn "Using default estimate of 1GB for disk usage"
-            fi
+            actual_disk_usage_mb=$(estimate_size_from_primary "${primary_host}")
         fi
     else
-        # PGDATA doesn't exist yet - use conservative estimate from primary
+        # PGDATA doesn't exist yet
         ocf_log info "PGDATA does not exist, querying primary for size estimate"
-        local db_size_bytes=$(run_as_pguser sh -c "${REMOTE_PGENV} ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} -U $(get_replication_user) -d postgres -Atc \"SELECT sum(pg_database_size(oid)) FROM pg_database\"" 2>/dev/null)
-
-        if [ -n "$db_size_bytes" ] && [ "$db_size_bytes" -gt 0 ]; then
-            actual_disk_usage_mb=$((db_size_bytes / 1024 / 1024))
-            actual_disk_usage_mb=$((actual_disk_usage_mb * 120 / 100))
-            ocf_log info "Estimated disk usage: ${actual_disk_usage_mb}MB"
-        else
-            actual_disk_usage_mb=1024
-            ocf_log warn "Using default estimate of 1GB"
-        fi
+        actual_disk_usage_mb=$(estimate_size_from_primary "${primary_host}")
     fi
 
     # Calculate required space based on backup mode
@@ -2408,12 +2458,12 @@ validate_pghba_config() {
     fi
 
     # Check for postgres database access (required for pg_rewind)
-    local postgres_access=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"
+    local postgres_access=$(sql_local "
         SELECT COUNT(*) FROM pg_hba_file_rules
         WHERE database @> '{postgres}'
         AND user_name @> '{${rep_user}}'
         AND type IN ('host', 'hostssl')
-    \"" 2>/dev/null)
+    ")
 
     if [ "$postgres_access" = "0" ] || [ -z "$postgres_access" ]; then
         ocf_log warn "pg_hba.conf WARNING: Missing entry for pg_rewind access"
@@ -2430,12 +2480,12 @@ validate_pghba_config() {
     fi
 
     # Check for replication database access (required for streaming replication and pg_basebackup)
-    local replication_access=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"
+    local replication_access=$(sql_local "
         SELECT COUNT(*) FROM pg_hba_file_rules
         WHERE database @> '{replication}'
         AND user_name @> '{${rep_user}}'
         AND type IN ('host', 'hostssl')
-    \"" 2>/dev/null)
+    ")
 
     if [ "$replication_access" = "0" ] || [ -z "$replication_access" ]; then
         ocf_log err "pg_hba.conf ERROR: Missing entry for replication access"
@@ -2503,7 +2553,7 @@ check_postgresql_config() {
     fi
 
     # 1. Check wal_level
-    local wal_level=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW wal_level\"" 2>/dev/null)
+    local wal_level=$(sql_local "SHOW wal_level")
     if [ "$wal_level" != "replica" ] && [ "$wal_level" != "logical" ]; then
         ocf_log err "CONFIGURATION ERROR: wal_level='${wal_level}' - MUST be 'replica' or 'logical' for replication!"
         ocf_log err "FIX: Set 'wal_level = replica' in postgresql.conf"
@@ -2513,7 +2563,7 @@ check_postgresql_config() {
     fi
 
     # 2. Check max_wal_senders
-    local max_wal_senders=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW max_wal_senders\"" 2>/dev/null)
+    local max_wal_senders=$(sql_local "SHOW max_wal_senders")
     if [ -n "$max_wal_senders" ] && [ "$max_wal_senders" -lt 2 ]; then
         ocf_log err "CONFIGURATION ERROR: max_wal_senders='${max_wal_senders}' - MUST be at least 2 for replication!"
         ocf_log err "FIX: Set 'max_wal_senders = 10' (or higher) in postgresql.conf"
@@ -2523,7 +2573,7 @@ check_postgresql_config() {
     fi
 
     # 3. Check max_replication_slots
-    local max_repl_slots=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW max_replication_slots\"" 2>/dev/null)
+    local max_repl_slots=$(sql_local "SHOW max_replication_slots")
     if [ -n "$max_repl_slots" ] && [ "$max_repl_slots" -lt 2 ]; then
         ocf_log err "CONFIGURATION ERROR: max_replication_slots='${max_repl_slots}' - MUST be at least 2!"
         ocf_log err "FIX: Set 'max_replication_slots = 10' (or higher) in postgresql.conf"
@@ -2533,7 +2583,7 @@ check_postgresql_config() {
     fi
 
     # 4. Check hot_standby
-    local hot_standby=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW hot_standby\"" 2>/dev/null)
+    local hot_standby=$(sql_local "SHOW hot_standby")
     if [ "$hot_standby" != "on" ]; then
         ocf_log warn "CONFIGURATION WARNING: hot_standby='${hot_standby}' - RECOMMENDED: 'on' for standby read queries"
         ocf_log warn "FIX: Set 'hot_standby = on' in postgresql.conf"
@@ -2544,12 +2594,12 @@ check_postgresql_config() {
 
     # 5. Check synchronous_commit (for sync replication mode)
     if [ "${OCF_RESKEY_rep_mode}" = "sync" ]; then
-        local sync_commit=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW synchronous_commit\"" 2>/dev/null)
+        local sync_commit=$(sql_local "SHOW synchronous_commit")
         check_synchronous_commit "$sync_commit" || warnings=$((warnings + 1))
     fi
 
     # 6. Check synchronous_standby_names
-    local sync_standby_names=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW synchronous_standby_names\"" 2>/dev/null)
+    local sync_standby_names=$(sql_local "SHOW synchronous_standby_names")
 
     if [ "${OCF_RESKEY_rep_mode}" = "sync" ] && ! pgsql_is_promoted; then
         # synchronous_standby_names has no effect on a standby; pgtwin sets it
@@ -2592,7 +2642,7 @@ check_postgresql_config() {
     fi
 
     # 7. Check restart_after_crash (CRITICAL for HA clusters)
-    local restart_after_crash=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW restart_after_crash\"" 2>/dev/null)
+    local restart_after_crash=$(sql_local "SHOW restart_after_crash")
     if [ "$restart_after_crash" != "off" ]; then
         ocf_log err "CRITICAL ERROR: restart_after_crash='${restart_after_crash}' - MUST be 'off' for Pacemaker-managed clusters!"
         ocf_log err "FIX: Set 'restart_after_crash = off' in postgresql.conf IMMEDIATELY"
@@ -2605,7 +2655,7 @@ check_postgresql_config() {
 
     # 8. Check wal_sender_timeout (performance/reliability)
     # Query pg_settings to get value in base unit (milliseconds)
-    local timeout_ms=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT setting::int FROM pg_settings WHERE name = 'wal_sender_timeout'\"" 2>/dev/null)
+    local timeout_ms=$(sql_local "SELECT setting::int FROM pg_settings WHERE name = 'wal_sender_timeout'")
     if [ -n "$timeout_ms" ]; then
         if [ "$timeout_ms" -lt 10000 ]; then
             ocf_log warn "PERFORMANCE WARNING: wal_sender_timeout=${timeout_ms}ms (<10 seconds) is very aggressive"
@@ -2619,7 +2669,7 @@ check_postgresql_config() {
     fi
 
     # 9. Check max_standby_streaming_delay (replication lag control)
-    local max_standby_delay=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW max_standby_streaming_delay\"" 2>/dev/null)
+    local max_standby_delay=$(sql_local "SHOW max_standby_streaming_delay")
     if [ "$max_standby_delay" = "-1" ]; then
         ocf_log warn "REPLICATION WARNING: max_standby_streaming_delay=-1 allows unbounded replication lag"
         ocf_log warn "Long-running queries on standby will delay WAL replay indefinitely"
@@ -2633,7 +2683,7 @@ check_postgresql_config() {
     fi
 
     # 10. Check archive_mode and archive_command (availability risk)
-    local archive_mode=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW archive_mode\"" 2>/dev/null)
+    local archive_mode=$(sql_local "SHOW archive_mode")
     if [ "$archive_mode" != "on" ]; then
         ocf_log info "INFO: archive_mode='${archive_mode}' (archiving disabled)"
         ocf_log info "OPTIONAL: Enable WAL archiving for point-in-time recovery"
@@ -2643,7 +2693,7 @@ check_postgresql_config() {
         ocf_log info "✓ archive_mode='${archive_mode}' (archiving enabled)"
 
         # Check archive_command for potential blocking issues
-        local archive_command=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW archive_command\"" 2>/dev/null)
+        local archive_command=$(sql_local "SHOW archive_command")
         if [ -n "$archive_command" ] && [ "$archive_command" != "/bin/true" ] && [ "$archive_command" != "" ]; then
             ocf_log info "Archive command: ${archive_command}"
 
@@ -2660,7 +2710,7 @@ check_postgresql_config() {
     fi
 
     # 11. Check listen_addresses (security notice)
-    local listen_addresses=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW listen_addresses\"" 2>/dev/null)
+    local listen_addresses=$(sql_local "SHOW listen_addresses")
     if [ "$listen_addresses" = "*" ]; then
         ocf_log info "SECURITY NOTICE: listen_addresses='*' (listening on all network interfaces)"
         ocf_log info "For production security, restrict to cluster network"
@@ -2723,7 +2773,7 @@ check_postgresql_config() {
 }
 
 pgsql_is_running() {
-    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+    if container_mode_on; then
         # Container mode: the postmaster of PGDATA runs in the container (its
         # PID in postmaster.pid is one of the container's PID namespace)
         pgtwin_container_pg_running
@@ -2746,7 +2796,7 @@ pgsql_is_promoted() {
     fi
 
     # Check if this is a primary (not in recovery mode)
-    local result=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT pg_is_in_recovery()\"" 2>/dev/null)
+    local result=$(sql_local "SELECT pg_is_in_recovery()")
 
     if [ "$result" = "f" ]; then
         return 0  # Is promoted (primary)
@@ -2847,7 +2897,7 @@ conn_require_auth_valid() {
 conn_require_auth_supported() {
     local ver major
     [ -z "${OCF_RESKEY_conn_require_auth}" ] && return 0
-    [ "${OCF_RESKEY_container_mode}" = "true" ] && return 0
+    container_mode_on && return 0
     ver=$("${PSQL}" --version 2>/dev/null | awk '{print $NF}')
     major=${ver%%.*}
     case "$major" in
@@ -2858,6 +2908,11 @@ conn_require_auth_supported() {
         return 1
     fi
     return 0
+}
+
+# Parameter checks that start and validate-all share
+parameters_valid() {
+    pair_config_valid && conn_require_auth_valid && isolation_params_valid && conn_require_auth_supported
 }
 
 # True if primary_conninfo of this standby does not carry the require_auth of
@@ -2900,16 +2955,15 @@ discover_promoted_node() {
     # ran as the postgres role without a password and could never succeed, so
     # only the CIB fallback worked. Short connect timeout: during a switchover
     # the VIP is down and an unanswered connect must not block the action.
-    local disc_user disc_opts=""
+    local disc_user
     disc_user=$(get_replication_user 2>/dev/null)
-    [ -n "$disc_user" ] && disc_opts="-U ${disc_user} -d postgres"
 
     # Method 1: Use VIP if configured
     if [ -n "${OCF_RESKEY_vip}" ]; then
         ocf_log debug "Attempting to discover promoted node via VIP ${OCF_RESKEY_vip}"
 
         # Try to connect to VIP and check if it's promoted
-        local vip_answer=$(run_as_pguser sh -c "${REMOTE_PGENV} PGCONNECT_TIMEOUT=2 ${PSQL} -X -h ${OCF_RESKEY_vip} -p ${OCF_RESKEY_pgport} ${disc_opts} -Atc \"SELECT NOT pg_is_in_recovery(), pg_postmaster_start_time()\"" 2>/dev/null)
+        local vip_answer=$(sql_remote "${OCF_RESKEY_vip}" "${disc_user}" "SELECT NOT pg_is_in_recovery(), pg_postmaster_start_time()" 2 2>/dev/null)
         local is_primary="${vip_answer%%|*}" vip_started="${vip_answer#*|}"
 
         if [ "$is_primary" = "t" ]; then
@@ -2923,7 +2977,7 @@ discover_promoted_node() {
             local me=$(get_cluster_node_name) node node_started
             for node in ${OCF_RESKEY_node_list}; do
                 [ "$node" = "$me" ] && continue
-                node_started=$(run_as_pguser sh -c "${REMOTE_PGENV} PGCONNECT_TIMEOUT=2 ${PSQL} -X -h ${node} -p ${OCF_RESKEY_pgport} ${disc_opts} -Atc \"SELECT pg_postmaster_start_time() WHERE NOT pg_is_in_recovery()\"" 2>/dev/null)
+                node_started=$(sql_remote "${node}" "${disc_user}" "SELECT pg_postmaster_start_time() WHERE NOT pg_is_in_recovery()" 2 2>/dev/null)
                 if [ -n "$node_started" ] && [ "$node_started" = "$vip_started" ]; then
                     ocf_log info "Discovered promoted node via VIP ${OCF_RESKEY_vip}: ${node}"
                     echo "$node"
@@ -2943,7 +2997,7 @@ discover_promoted_node() {
         ocf_log debug "Attempting to discover promoted node via node_list"
 
         for node in ${OCF_RESKEY_node_list}; do
-            local is_primary=$(run_as_pguser sh -c "${REMOTE_PGENV} PGCONNECT_TIMEOUT=2 ${PSQL} -X -h ${node} -p ${OCF_RESKEY_pgport} ${disc_opts} -Atc \"SELECT NOT pg_is_in_recovery()\"" 2>/dev/null)
+            local is_primary=$(sql_remote "${node}" "${disc_user}" "SELECT NOT pg_is_in_recovery()" 2 2>/dev/null)
 
             if [ "$is_primary" = "t" ]; then
                 promoted_node="$node"
@@ -3008,7 +3062,7 @@ check_replication_health() {
         fi
 
         # Check if standby is receiving WAL
-        wal_receiver_status=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT status FROM pg_stat_wal_receiver\"" 2>/dev/null)
+        wal_receiver_status=$(sql_local "SELECT status FROM pg_stat_wal_receiver")
     fi
 
     if [ "$wal_receiver_status" = "streaming" ]; then
@@ -3145,7 +3199,7 @@ set_promotion_eligibility() {
                 local sync_filter="AND sync_state IN ('sync', 'quorum')"
                 [ "${OCF_RESKEY_rep_mode}" = "sync" ] || sync_filter=""
                 if [ -z "${PGLOCAL_AT:-}" ]; then
-                    synced=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' ${sync_filter}\"" 2>/dev/null)
+                    synced=$(sql_local "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' ${sync_filter}")
                 elif [ -n "$sync_filter" ]; then
                     synced="$PGLOCAL_N_SYNC"
                 else
@@ -3209,7 +3263,7 @@ drop_permanent_promotion_score() {
 # "postgres" like the other discovery queries - as the postgres role without a
 # password it can never answer in a setup following QUICKSTART.md)
 no_primary_in_cluster() {
-    local peer peer_host state rep_user opts=""
+    local peer peer_host state rep_user
     peer=$(pgtwin_peer_member)
     if [ -z "$peer" ]; then
         # The peer is not a member. With fencing, a peer the cluster recorded as
@@ -3223,8 +3277,7 @@ no_primary_in_cluster() {
     fi
     peer_host=$(resolve_cluster_node_to_hostname "$peer") || return 1
     rep_user=$(get_replication_user 2>/dev/null)
-    [ -n "$rep_user" ] && opts="-U ${rep_user} -d postgres"
-    state=$(run_as_pguser sh -c "${REMOTE_PGENV} PGCONNECT_TIMEOUT=3 ${PSQL} -X -h ${peer_host} -p ${OCF_RESKEY_pgport} ${opts} -Atc \"SELECT pg_is_in_recovery()\"" 2>/dev/null)
+    state=$(sql_remote "${peer_host}" "${rep_user}" "SELECT pg_is_in_recovery()" 3 2>/dev/null)
     case "$state" in
         t) return 0 ;;          # peer is a standby too
         f) return 1 ;;          # peer is a primary
@@ -3326,7 +3379,7 @@ pgsql_monitor() {
     # Ask PostgreSQL everything at once. If that fails, find out whether it
     # answers at all; the checks below then ask one by one.
     if ! pgtwin_read_local; then
-        run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c 'SELECT 1' >/dev/null 2>&1"
+        sql_local "SELECT 1" >/dev/null
         rc=$?
 
         if [ $rc -ne 0 ]; then
@@ -3371,7 +3424,7 @@ pgsql_monitor() {
             if [ -n "${PGLOCAL_AT:-}" ]; then
                 current_sync="$PGLOCAL_SYNC_NAMES"
             else
-                current_sync=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW synchronous_standby_names\"" 2>/dev/null)
+                current_sync=$(sql_local "SHOW synchronous_standby_names")
             fi
 
             # Skip if admin uses advanced syntax (FIRST, ANY)
@@ -3410,11 +3463,7 @@ pgsql_monitor() {
                     ocf_log info "Monitor: Old value: '$current_sync'"
                     ocf_log info "Monitor: New value: '$safe_sync'"
 
-                    run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \
-                        \"ALTER SYSTEM SET synchronous_standby_names = '${safe_sync}'\"" >/dev/null 2>&1
-
-                    if [ $? -eq 0 ]; then
-                        run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c 'SELECT pg_reload_conf()'" >/dev/null 2>&1
+                    if set_sync_names "$safe_sync"; then
                         ocf_log info "Monitor: synchronous_standby_names updated successfully"
                     else
                         ocf_log warn "Monitor: Failed to update synchronous_standby_names"
@@ -3432,9 +3481,9 @@ pgsql_monitor() {
             failed_archives="$PGLOCAL_ARCHIVE_FAILED"
             last_failed_time="$PGLOCAL_ARCHIVE_LAST"
         else
-            archive_mode=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SHOW archive_mode\"" 2>/dev/null)
-            failed_archives=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT failed_count FROM pg_stat_archiver\"" 2>/dev/null)
-            last_failed_time=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT last_failed_time FROM pg_stat_archiver WHERE last_failed_time IS NOT NULL\"" 2>/dev/null)
+            archive_mode=$(sql_local "SHOW archive_mode")
+            failed_archives=$(sql_local "SELECT failed_count FROM pg_stat_archiver")
+            last_failed_time=$(sql_local "SELECT last_failed_time FROM pg_stat_archiver WHERE last_failed_time IS NOT NULL")
         fi
         if [ "$archive_mode" = "on" ]; then
             if [ -n "$failed_archives" ] && [ "$failed_archives" -gt 0 ]; then
@@ -3587,11 +3636,11 @@ check_replication_slots() {
     if [ -n "${PGLOCAL_AT:-}" ]; then
         slot_size="$PGLOCAL_SLOT_MB"
     else
-        slot_size=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"
+        slot_size=$(sql_local "
             SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) / 1024 / 1024
             FROM pg_replication_slots
             WHERE slot_name='${OCF_RESKEY_slot_name}'
-        \"" 2>/dev/null)
+        ")
     fi
 
     if [ -z "$slot_size" ] || [ "$slot_size" = "" ]; then
@@ -3624,9 +3673,9 @@ check_replication_slots() {
     # Check 2: Slot size exceeds the size of all databases (a rebuild copies
     # them all). Up to 1.8.7 this took the database "postgres" alone, usually a
     # few MB: every slot above min_drop_threshold was dropped.
-    local db_size_mb=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"
+    local db_size_mb=$(sql_local "
         SELECT (sum(pg_database_size(oid)) / 1024 / 1024)::bigint FROM pg_database
-    \"" 2>/dev/null)
+    ")
 
     if [ -n "$db_size_mb" ] && [ "$db_size_mb" != "" ]; then
         db_size_mb=$(printf "%.0f" "$db_size_mb" 2>/dev/null)
@@ -3650,9 +3699,9 @@ check_replication_slots() {
         ocf_log info "Standby will be automatically recovered via pg_basebackup when it reconnects"
 
         # Drop the replication slot
-        run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"
+        sql_local "
             SELECT pg_drop_replication_slot('${OCF_RESKEY_slot_name}')
-        \"" 2>/dev/null
+        "
 
         local drop_rc=$?
 
@@ -3714,7 +3763,7 @@ validate_pg_version() {
     fi
 
     # Get expected version based on mode
-    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+    if container_mode_on; then
         # Container mode: use configured pg_major_version
         if [ -n "${OCF_RESKEY_pg_major_version}" ]; then
             expected_version="${OCF_RESKEY_pg_major_version}"
@@ -3770,7 +3819,7 @@ validate_pg_version() {
         ocf_log err "  - Incompatibility errors"
         ocf_log err ""
         ocf_log err "Resolution options:"
-        if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+        if container_mode_on; then
             ocf_log err "  1. Use matching PostgreSQL version (set pg_major_version='${data_version}' in cluster config)"
         else
             ocf_log err "  1. Install PostgreSQL ${data_version} package to match existing data"
@@ -3803,8 +3852,7 @@ ensure_primary_replication_slot() {
     # pg_basebackup -S and every walreceiver fails on it, so the rebuild of a
     # standby whose WAL was removed would fail forever. Drop it if no one uses
     # it; it is recreated below.
-    result=$(run_as_pguser env ${REMOTE_PGENV} ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \
-        "SELECT slot_name, pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${OCF_RESKEY_slot_name}' AND wal_status = 'lost' AND NOT active" 2>&1)
+    result=$(sql_remote "${primary_host}" "${rep_user}" "SELECT slot_name, pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${OCF_RESKEY_slot_name}' AND wal_status = 'lost' AND NOT active" 2>&1)
     if [ $? -ne 0 ]; then
         ocf_log warn "Could not check replication slot '${OCF_RESKEY_slot_name}' for invalidation on primary ${primary_host}: ${result}"
     elif [ -n "$result" ]; then
@@ -3813,7 +3861,7 @@ ensure_primary_replication_slot() {
 
     # immediately_reserve: the slot has to protect WAL from the moment it exists
     local slot_sql="SELECT CASE WHEN (SELECT count(*) FROM pg_replication_slots WHERE slot_name = '${OCF_RESKEY_slot_name}') = 0 THEN (SELECT pg_create_physical_replication_slot('${OCF_RESKEY_slot_name}', true))::text ELSE 'already_exists' END"
-    result=$(run_as_pguser env ${REMOTE_PGENV} ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc "${slot_sql}" 2>&1)
+    result=$(sql_remote "${primary_host}" "${rep_user}" "${slot_sql}" 2>&1)
     if [ $? -ne 0 ]; then
         ocf_log warn "Could not check replication slot '${OCF_RESKEY_slot_name}' on primary ${primary_host}: ${result}"
         return 1
@@ -3839,8 +3887,7 @@ get_pg_log_directory() {
 # "Database cluster state" from pg_controldata ("in production", "shut down",
 # "in archive recovery", "shut down in recovery", ...). Empty if unreadable.
 local_cluster_state() {
-    run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null | \
-        sed -n 's/^Database cluster state: *//p'
+    controldata_field "Database cluster state"
 }
 
 # Timeline this data directory actually follows.
@@ -3860,21 +3907,21 @@ local_cluster_state() {
 # A primary (or a crashed primary) keeps its checkpoint timeline.
 local_effective_timeline() {
     local cd tli cp_tli state min_tli h hex n pos ckpt minrec sw
-    cd=$(run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null)
-    tli=$(echo "$cd" | sed -n "s/^Latest checkpoint's TimeLineID: *//p")
+    cd=$(controldata)
+    tli=$(controldata_field "Latest checkpoint's TimeLineID" "$cd")
     case "$tli" in ''|*[!0-9]*) return 1 ;; esac
     cp_tli=$tli
-    state=$(echo "$cd" | sed -n 's/^Database cluster state: *//p')
+    state=$(controldata_field "Database cluster state" "$cd")
     case "$state" in
         "in archive recovery"|"shut down in recovery")
-            min_tli=$(echo "$cd" | sed -n "s/^Min recovery ending loc's timeline: *//p")
+            min_tli=$(controldata_field "Min recovery ending loc's timeline" "$cd")
             case "$min_tli" in ''|*[!0-9]*) ;; *) [ "$min_tli" -gt "$tli" ] && tli=$min_tli ;; esac
             # position on the checkpoint timeline (only if the minimum recovery
             # point has not moved to a newer timeline already)
             pos=""
             if [ "$tli" -eq "$cp_tli" ]; then
-                ckpt=$(lsn_to_int "$(echo "$cd" | sed -n 's/^Latest checkpoint location: *//p')")
-                minrec=$(lsn_to_int "$(echo "$cd" | sed -n 's/^Minimum recovery ending location: *//p')")
+                ckpt=$(lsn_to_int "$(controldata_field "Latest checkpoint location" "$cd")")
+                minrec=$(lsn_to_int "$(controldata_field "Minimum recovery ending location" "$cd")")
                 pos=${ckpt:-0}
                 [ -n "$minrec" ] && [ "$minrec" -gt "$pos" ] && pos=$minrec
             fi
@@ -3921,11 +3968,11 @@ STANDBY_SLOT_SQL="SELECT CASE WHEN NOT pg_is_in_recovery() THEN 'primary' WHEN s
 # tell: recycled segments carry future names.
 standby_next_wal_lsn() {
     local lsn cd redo tli out
-    lsn=$(run_as_pguser ${PSQL} -X -p ${OCF_RESKEY_pgport} -d postgres -Atc "SELECT greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())" 2>/dev/null)
+    lsn=$(sql_local "SELECT greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())")
     if [[ "$lsn" =~ ^[0-9A-F]+/[0-9A-F]+$ ]]; then echo "$lsn"; return 0; fi
-    cd=$(run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null) || return 1
-    redo=$(echo "$cd" | sed -n "s/^Latest checkpoint's REDO location: *//p")
-    tli=$(echo "$cd" | sed -n "s/^Latest checkpoint's TimeLineID: *//p")
+    cd=$(controldata) || return 1
+    redo=$(controldata_field "Latest checkpoint's REDO location" "$cd")
+    tli=$(controldata_field "Latest checkpoint's TimeLineID" "$cd")
     [[ "$redo" =~ ^[0-9A-F]+/[0-9A-F]+$ ]] && [[ "$tli" =~ ^[0-9]+$ ]] || return 1
     pg_tool_available "${PG_WALDUMP}" || return 1
     out=$(run_as_pguser "${PG_WALDUMP}" -q -p "${PGDATA}/pg_wal" -t "$tli" -s "$redo" 2>&1 | tail -1)
@@ -3937,7 +3984,7 @@ standby_next_wal_lsn() {
             # recovery asks the primary for it (start of that segment)
             local f segsize segno value
             f=$(echo "$out" | grep -oE '"[0-9A-F]{24}"' | tr -d '"')
-            segsize=$(echo "$cd" | sed -n 's/^Bytes per WAL segment: *//p')
+            segsize=$(controldata_field "Bytes per WAL segment" "$cd")
             [[ "$f" =~ ^[0-9A-F]{24}$ ]] && [[ "$segsize" =~ ^[0-9]+$ ]] && [ "$segsize" -gt 0 ] || return 1
             segno=$(( 16#${f:8:8} * (4294967296 / segsize) + 16#${f:16:8} ))
             value=$(( segno * segsize ))
@@ -3968,14 +4015,13 @@ standby_wal_missing_on_primary() {
     rep_user=$(get_replication_user 2>/dev/null)
     [ -n "$rep_user" ] || return 1
     lsn=$(standby_next_wal_lsn) || return 1
-    segsize=$(run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null | sed -n 's/^Bytes per WAL segment: *//p')
+    segsize=$(controldata_field "Bytes per WAL segment")
     [[ "$segsize" =~ ^[0-9]+$ ]] && [ "$segsize" -gt 0 ] || return 1
     per_id=$(( 4294967296 / segsize ))
     value=$(( (16#${lsn%/*} << 32) + 16#${lsn#*/} ))
     segno=$(( value / segsize ))
     next=$(printf '%08X%08X' $(( segno / per_id )) $(( segno % per_id )))
-    if ! oldest=$(run_as_pguser env ${REMOTE_PGENV} ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \
-        "SELECT min(right(f, 16)) FROM pg_ls_dir('pg_wal', true, false) AS f WHERE f ~ '^[0-9A-F]{24}\$'" 2>&1); then
+    if ! oldest=$(sql_remote "${primary_host}" "${rep_user}" "SELECT min(right(f, 16)) FROM pg_ls_dir('pg_wal', true, false) AS f WHERE f ~ '^[0-9A-F]{24}\$'" 2>&1); then
         ocf_log warn "Cannot list pg_wal on primary ${primary_host} as ${rep_user}, falling back to the server log: ${oldest}"
         ocf_log warn "Fix: GRANT EXECUTE ON FUNCTION pg_ls_dir(text, boolean, boolean) TO ${rep_user}; (QUICKSTART, also needed by pg_rewind)"
         return 1
@@ -4064,10 +4110,7 @@ standby_start_stuck_at_invalid_wal() {
 pgsql_start() {
     local rc
 
-    pair_config_valid || return $OCF_ERR_CONFIGURED
-    conn_require_auth_valid || return $OCF_ERR_CONFIGURED
-    isolation_params_valid || return $OCF_ERR_CONFIGURED
-    conn_require_auth_supported || return $OCF_ERR_CONFIGURED
+    parameters_valid || return $OCF_ERR_CONFIGURED
 
     if pgsql_is_running; then
         ocf_log info "PostgreSQL is already running"
@@ -4215,7 +4258,7 @@ pgsql_start() {
     fi
 
     # Container mode: Ensure container is running before starting PostgreSQL
-    if [ "${OCF_RESKEY_container_mode}" = "true" ]; then
+    if container_mode_on; then
         if type pgtwin_ensure_container_running >/dev/null 2>&1; then
             ocf_log info "Container mode enabled, ensuring container is running"
             pgtwin_ensure_container_running || {
@@ -4275,10 +4318,8 @@ pgsql_start() {
 
         # Non-blocking timeline divergence warning (best effort)
         # This helps admins detect timeline issues before PostgreSQL startup fails
-        local local_timeline=""
-        if pg_tool_available pg_controldata; then
-            local_timeline=$(local_effective_timeline)
-        fi
+        local local_timeline
+        local_timeline=$(local_effective_timeline)
 
         if [ "${PGTWIN_DEMOTE_START:-false}" = "true" ]; then
             # Demote of a switchover: the demote checked the timeline against
@@ -4314,9 +4355,7 @@ pgsql_start() {
                     # reports the timeline of its last restartpoint, which lags behind:
                     # during a switchover the demoting primary saw the not yet promoted
                     # standby as "diverged" and ran pg_rewind against it on every switch.
-                    local other_timeline=$(run_as_pguser sh -c \
-                        "${REMOTE_PGENV} ${PSQL} -X -h ${node_to_check} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \
-                        \"SELECT ${PRIMARY_TIMELINE_SQL}\" 2>/dev/null" || echo "")
+                    local other_timeline=$(sql_remote "${node_to_check}" "${rep_user}" "SELECT ${PRIMARY_TIMELINE_SQL}" 2>/dev/null)
 
                     if [ -n "$other_timeline" ]; then
                         ocf_log info "Other node timeline: ${other_timeline} (${node_to_check})"
@@ -4504,7 +4543,7 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
     # Wait for PostgreSQL to be ready
     local count=0
     while [ $count -lt 60 ]; do
-        if run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c 'SELECT 1' >/dev/null 2>&1"; then
+        if sql_local "SELECT 1" >/dev/null; then
             ocf_log info "PostgreSQL started successfully"
 
             # v1.7.0: Update application_name and synchronous_standby_names using ALTER SYSTEM
@@ -4537,6 +4576,13 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
     return $OCF_ERR_GENERIC
 }
 
+# Container mode: stop and remove the container after PostgreSQL has stopped
+stop_container() {
+    container_mode_on && type pgtwin_container_stop >/dev/null 2>&1 || return 0
+    ocf_log info "Stopping container"
+    pgtwin_container_stop
+}
+
 pgsql_stop() {
     local rc
 
@@ -4556,14 +4602,7 @@ pgsql_stop() {
         if ! pgsql_is_running; then
             ocf_log info "PostgreSQL stopped successfully"
 
-            # Container mode: Stop and cleanup container
-            if [ "${OCF_RESKEY_container_mode}" = "true" ]; then
-                if type pgtwin_container_stop >/dev/null 2>&1; then
-                    ocf_log info "Stopping container"
-                    pgtwin_container_stop
-                fi
-            fi
-
+            stop_container
             return $OCF_SUCCESS
         fi
         sleep 1
@@ -4577,14 +4616,7 @@ pgsql_stop() {
     sleep 2
 
     if ! pgsql_is_running; then
-        # Container mode: Stop and cleanup container
-        if [ "${OCF_RESKEY_container_mode}" = "true" ]; then
-            if type pgtwin_container_stop >/dev/null 2>&1; then
-                ocf_log info "Stopping container"
-                pgtwin_container_stop
-            fi
-        fi
-
+        stop_container
         return $OCF_SUCCESS
     fi
 
@@ -4601,12 +4633,12 @@ check_replication_lag() {
         return 0
     fi
 
-    local lag=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"
+    local lag=$(sql_local "
         SELECT COALESCE(
             pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()),
             0
         )
-    \"" 2>/dev/null)
+    ")
 
     if [ -z "$lag" ]; then
         echo "0"
@@ -4698,13 +4730,10 @@ peer_is_leaving() {
 # The LSN is the replay position of a standby or the current position of a
 # primary. Returns 1 if the node does not answer or the answer is not valid.
 query_data_state() {
-    local host="$1" hostopts="" rep_user out renv=""
-    if [ -n "$host" ]; then
-        rep_user=$(get_replication_user)
-        hostopts="-h ${host} -U ${rep_user} -d postgres"
-        renv="${REMOTE_PGENV}"
-    fi
-    out=$(run_as_pguser sh -c "${renv} PGCONNECT_TIMEOUT=3 ${PSQL} -X ${hostopts} -p ${OCF_RESKEY_pgport} -Atc \"SELECT coalesce(${PRIMARY_TIMELINE_SQL}, (SELECT timeline_id FROM pg_control_checkpoint())) || ' ' || CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text ELSE pg_current_wal_lsn()::text END\"" 2>/dev/null) || return 1
+    local host="$1" out PGCONNECT_TIMEOUT=3
+    local -a ask=(sql_local)
+    [ -n "$host" ] && ask=(sql_remote "$host" "$(get_replication_user)")
+    out=$("${ask[@]}" "SELECT coalesce(${PRIMARY_TIMELINE_SQL}, (SELECT timeline_id FROM pg_control_checkpoint())) || ' ' || CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text ELSE pg_current_wal_lsn()::text END" 2>/dev/null) || return 1
     case "$out" in
         [0-9]*" "[0-9A-Fa-f]*/[0-9A-Fa-f]*) ;;
         *) return 1 ;;
@@ -4720,7 +4749,7 @@ query_data_state() {
     # timeline is used as before.
     local hist tli
     local hist_sql="SELECT max(('x'||substr(f,1,8))::bit(32)::int) FROM pg_ls_dir('pg_wal', true, false) AS f WHERE f ~ '^[0-9A-F]{8}[.]history\$'"
-    hist=$(run_as_pguser env ${renv} PGCONNECT_TIMEOUT=3 ${PSQL} -X ${hostopts} -p ${OCF_RESKEY_pgport} -Atc "$hist_sql" 2>/dev/null)
+    hist=$("${ask[@]}" "$hist_sql" 2>/dev/null)
     tli=${out%% *}
     case "$hist" in
         ""|*[!0-9]*) ;;
@@ -4927,15 +4956,14 @@ check_promotion_safety() {
         # Query primary: Is this standby in sync state? As the replication user
         # on database "postgres", like the discovery queries: as the postgres
         # role without a password the query failed and read as "not found"
-        local chk_user chk_opts=""
+        local chk_user
         chk_user=$(get_replication_user 2>/dev/null)
-        [ -n "$chk_user" ] && chk_opts="-U ${chk_user} -d postgres"
-        local sync_state=$(run_as_pguser sh -c "${REMOTE_PGENV} PGCONNECT_TIMEOUT=2 ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} ${chk_opts} -Atc \"
+        local sync_state=$(sql_remote "${primary_host}" "${chk_user}" "
             SELECT coalesce(sync_state, 'hidden')
             FROM pg_stat_replication
             WHERE application_name='${app_name}'
                 AND (state='streaming' OR state IS NULL)
-        \"" 2>/dev/null)
+        " 2 2>/dev/null)
 
         if [ "$sync_state" = "sync" ]; then
             ocf_log info "✅ Promotion safety check PASSED: Node has sync_state='sync' (PostgreSQL guarantees caught up)"
@@ -5140,13 +5168,10 @@ check_timeline_divergence() {
     fi
 
     # Get local checkpoint LSN and timeline from pg_controldata
-    local local_checkpoint_lsn=""
-    local local_timeline=""
-
-    if pg_tool_available pg_controldata; then
-        local_checkpoint_lsn=$(run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null | grep "Latest checkpoint location:" | awk '{print $NF}')
-        local_timeline=$(run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null | grep "Latest checkpoint's TimeLineID:" | awk '{print $NF}')
-    fi
+    local cd local_checkpoint_lsn local_timeline
+    cd=$(controldata)
+    local_checkpoint_lsn=$(controldata_field "Latest checkpoint location" "$cd")
+    local_timeline=$(controldata_field "Latest checkpoint's TimeLineID" "$cd")
 
     if [ -z "$local_checkpoint_lsn" ] || [ -z "$local_timeline" ]; then
         ocf_log debug "Could not read local pg_controldata, assuming no divergence"
@@ -5156,8 +5181,8 @@ check_timeline_divergence() {
     ocf_log info "Local PGDATA state: timeline=${local_timeline}, checkpoint_lsn=${local_checkpoint_lsn}"
 
     # Try to get primary's current WAL position
-    local primary_current_lsn=$(run_as_pguser sh -c "${REMOTE_PGENV} ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \"SELECT pg_current_wal_lsn()\"" 2>/dev/null)
-    local primary_timeline=$(run_as_pguser sh -c "${REMOTE_PGENV} ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \"SELECT ${PRIMARY_TIMELINE_SQL}\"" 2>/dev/null)
+    local primary_current_lsn=$(sql_remote "${primary_host}" "${rep_user}" "SELECT pg_current_wal_lsn()" 2>/dev/null)
+    local primary_timeline=$(sql_remote "${primary_host}" "${rep_user}" "SELECT ${PRIMARY_TIMELINE_SQL}" 2>/dev/null)
 
     if [ -z "$primary_current_lsn" ] || [ -z "$primary_timeline" ]; then
         ocf_log warn "Could not query primary for timeline/LSN, will attempt demotion and let PostgreSQL detect issues"
@@ -5175,7 +5200,7 @@ check_timeline_divergence() {
 
     # Check if local checkpoint is ahead of primary's current position
     # This indicates the local node has WAL that the primary doesn't have
-    local lsn_compare=$(run_as_pguser sh -c "${REMOTE_PGENV} ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc \"SELECT pg_wal_lsn_diff('${local_checkpoint_lsn}', '${primary_current_lsn}')\"" 2>/dev/null)
+    local lsn_compare=$(sql_remote "${primary_host}" "${rep_user}" "SELECT pg_wal_lsn_diff('${local_checkpoint_lsn}', '${primary_current_lsn}')" 2>/dev/null)
 
     if [ -n "$lsn_compare" ] && [ "$lsn_compare" -gt 0 ]; then
         ocf_log warn "WAL divergence detected: local checkpoint ${local_checkpoint_lsn} is ahead of primary ${primary_current_lsn} by $lsn_compare bytes"
@@ -5194,12 +5219,8 @@ pgsql_demote() {
     set_promotion_eligibility "eligible"
     local primary_host=""
     local rep_user
-    local app_name
 
     rep_user=$(get_replication_user)
-
-    get_application_name
-    app_name="$APPLICATION_NAME"
 
     if ! pgsql_is_promoted; then
         ocf_log info "PostgreSQL is already demoted"
@@ -5212,8 +5233,8 @@ pgsql_demote() {
     # clear_peer_unsynced_after_clean_stop)
     local peer_streaming=false peer_app peer_name
     peer_name=$(pgtwin_peer)
-    peer_app=$(echo "${peer_name%%.*}" | tr '-' '_')
-    if [ -n "$peer_app" ] && [ "$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) FROM pg_stat_replication WHERE application_name = '${peer_app}' AND state = 'streaming'\"" 2>/dev/null)" -gt 0 ] 2>/dev/null; then
+    peer_app=$(node_app_name "$peer_name")
+    if [ -n "$peer_app" ] && [ "$(sql_local "SELECT count(*) FROM pg_stat_replication WHERE application_name = '${peer_app}' AND state = 'streaming'")" -gt 0 ] 2>/dev/null; then
         peer_streaming=true
     fi
 
@@ -5221,7 +5242,7 @@ pgsql_demote() {
     # without waiting and the peer is recorded as not in sync, so the peer cannot
     # be promoted after this node. Written before anything below can fail.
     if [ "${OCF_RESKEY_rep_mode}" = "sync" ] && [ "$peer_streaming" = "false" ] && \
-       [ -z "$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc 'SHOW synchronous_standby_names'" 2>/dev/null)" ] && \
+       [ -z "$(sql_local "SHOW synchronous_standby_names")" ] && \
        [ -n "$peer_name" ] && [ -n "$(node_unsynced_since "$peer_name")" ]; then
         date +%s | pgtwin_write "$(alone_ok_file)"
         ocf_log info "Demoted as primary/async (${peer_name} recorded as not in sync): this node may be promoted alone after a restart"
@@ -5293,7 +5314,7 @@ pgsql_demote() {
             ocf_log warn "No promoted node found by discover_promoted_node() or .pgpass; re-checking node_list with verification before falling back"
             for node in ${OCF_RESKEY_node_list}; do
                 if [ "$node" != "$local_node_name" ] && [ "$node" != "$local_hostname" ]; then
-                    local candidate_is_primary=$(run_as_pguser sh -c "${REMOTE_PGENV} ${PSQL} -X -h ${node} -p ${OCF_RESKEY_pgport} -Atc \"SELECT NOT pg_is_in_recovery()\"" 2>/dev/null)
+                    local candidate_is_primary=$(sql_remote "${node}" "${rep_user}" "SELECT NOT pg_is_in_recovery()" 2>/dev/null)
                     if [ "$candidate_is_primary" = "t" ]; then
                         primary_host="$node"
                         ocf_log info "Verified ${node} is actually promoted; using it"
@@ -5350,11 +5371,7 @@ pgsql_demote() {
     stop_file=$(stop_after_demote_file)
     if [ -f "$stop_file" ] && [ ! -L "$stop_file" ] && [ $(( $(date +%s) - $(stat -c %Y "$stop_file" 2>/dev/null || echo 0) )) -lt 300 ]; then
         rm -f "$stop_file"
-        run_as_pguser touch "${PGDATA}/standby.signal"
-        run_as_pguser sh -c "cat > ${PGDATA}/postgresql.auto.conf" <<EOF
-primary_conninfo = 'host=${primary_host} port=${OCF_RESKEY_pgport} user=${rep_user} application_name=${app_name} sslmode=prefer passfile=${OCF_RESKEY_pgpassfile}${REMOTE_CONNINFO}'
-primary_slot_name = '${OCF_RESKEY_slot_name}'
-EOF
+        write_standby_conf "${primary_host}" "${rep_user}"
         ocf_log info "PostgreSQL demoted (stopped, standby configuration written): this node is stopped in the same transition"
         return $OCF_SUCCESS
     fi
@@ -5381,14 +5398,7 @@ EOF
     # No divergence detected, proceed with normal demotion
     ocf_log info "No timeline divergence detected, proceeding with normal demotion"
 
-    # Create standby.signal
-    run_as_pguser touch "${PGDATA}/standby.signal"
-
-    # Update postgresql.auto.conf for replication with validated application name
-    run_as_pguser sh -c "cat > ${PGDATA}/postgresql.auto.conf" <<EOF
-primary_conninfo = 'host=${primary_host} port=${OCF_RESKEY_pgport} user=${rep_user} application_name=${app_name} sslmode=prefer passfile=${OCF_RESKEY_pgpassfile}${REMOTE_CONNINFO}'
-primary_slot_name = '${OCF_RESKEY_slot_name}'
-EOF
+    write_standby_conf "${primary_host}" "${rep_user}" || return $OCF_ERR_GENERIC
 
     # Start as standby. In a switchover (the peer streamed until the stop) the
     # peer is promoted only after this demote: the start skips its discovery
@@ -5425,22 +5435,22 @@ prepare_standby_slot() {
     if [ -n "${PGLOCAL_AT:-}" ]; then
         state="$PGLOCAL_SLOT_STATE"
     else
-        state=$(run_as_pguser ${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc "${STANDBY_SLOT_SQL//@SLOT@/$slot}" 2>/dev/null) || return 0
+        state=$(sql_local "${STANDBY_SLOT_SQL//@SLOT@/$slot}") || return 0
     fi
 
     case "$state" in
         recreate)
-            run_as_pguser ${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc "SELECT pg_drop_replication_slot('${slot}')" >/dev/null 2>&1
+            sql_local "SELECT pg_drop_replication_slot('${slot}')" >/dev/null
             ;&
         missing)
-            if run_as_pguser ${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc "SELECT pg_create_physical_replication_slot('${slot}', true)" >/dev/null 2>&1; then
+            if sql_local "SELECT pg_create_physical_replication_slot('${slot}', true)" >/dev/null; then
                 ocf_log info "Replication slot ${slot} prepared on this standby (WAL from the last restartpoint reserved, ready for promotion)"
             else
                 ocf_log debug "Could not prepare replication slot ${slot} on this standby"
             fi
             ;;
         advance\ *)
-            run_as_pguser ${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc "SELECT pg_replication_slot_advance('${slot}', '${state#advance }')" >/dev/null 2>&1 || \
+            sql_local "SELECT pg_replication_slot_advance('${slot}', '${state#advance }')" >/dev/null || \
                 ocf_log debug "Could not advance replication slot ${slot} on this standby"
             ;;
     esac
@@ -5456,7 +5466,7 @@ create_replication_slot() {
     # the standby, so every failover creates a fresh one on the new primary;
     # a standby that is away for a while (pg-b: 2026-09-23 to 2026-10-10)
     # then finds its WAL recycled and can never catch up.
-    local slot_state=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) || '|' || count(restart_lsn) || '|' || coalesce(bool_or(active)::int, 0) FROM pg_replication_slots WHERE slot_name='${OCF_RESKEY_slot_name}'\"" 2>/dev/null)
+    local slot_state=$(sql_local "SELECT count(*) || '|' || count(restart_lsn) || '|' || coalesce(bool_or(active)::int, 0) FROM pg_replication_slots WHERE slot_name='${OCF_RESKEY_slot_name}'")
 
     case "$slot_state" in
         1\|1\|*)
@@ -5467,7 +5477,7 @@ create_replication_slot() {
             # Exists but reserves nothing and nobody is using it: replace it
             # with a reserving one instead of keeping a slot that protects no WAL.
             ocf_log warn "Replication slot ${OCF_RESKEY_slot_name} exists without reserved WAL, recreating it"
-            run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"SELECT pg_drop_replication_slot('${OCF_RESKEY_slot_name}')\"" >/dev/null 2>&1
+            sql_local "SELECT pg_drop_replication_slot('${OCF_RESKEY_slot_name}')" >/dev/null
             ;;
         1\|0\|1)
             ocf_log info "Replication slot ${OCF_RESKEY_slot_name} already exists (in use)"
@@ -5475,7 +5485,7 @@ create_replication_slot() {
             ;;
     esac
 
-    run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"SELECT pg_create_physical_replication_slot('${OCF_RESKEY_slot_name}', true)\"" >/dev/null 2>&1
+    sql_local "SELECT pg_create_physical_replication_slot('${OCF_RESKEY_slot_name}', true)" >/dev/null
 
     if [ $? -eq 0 ]; then
         ocf_log info "Replication slot ${OCF_RESKEY_slot_name} created successfully (WAL reserved)"
@@ -5484,6 +5494,34 @@ create_replication_slot() {
         ocf_log warn "Failed to create replication slot ${OCF_RESKEY_slot_name}"
         return 1
     fi
+}
+
+# standby_conninfo <primary host> <replication user>: value of primary_conninfo
+standby_conninfo() {
+    ensure_pgpass || PGPASS_FILE=""
+    get_application_name
+    echo "host=$1 port=${OCF_RESKEY_pgport} user=$2 application_name=${APPLICATION_NAME} sslmode=prefer${PGPASS_FILE:+ passfile=${PGPASS_FILE}}${REMOTE_CONNINFO}"
+}
+
+# write_standby_conf <primary host> <replication user>: make the stopped data
+# directory a standby of that host. standby.signal first: without it PostgreSQL
+# would start as primary.
+write_standby_conf() {
+    if ! run_as_pguser touch "${PGDATA}/standby.signal"; then
+        ocf_log err "Failed to create ${PGDATA}/standby.signal"
+        return 1
+    fi
+    if ! run_as_pguser sh -c 'cat > "$1"' sh "${PGDATA}/postgresql.auto.conf" <<EOF
+# Do not edit this file manually!
+# It will be overwritten by the ALTER SYSTEM command.
+primary_conninfo = '$(standby_conninfo "$1" "$2")'
+primary_slot_name = '${OCF_RESKEY_slot_name}'
+EOF
+    then
+        ocf_log err "Failed to write postgresql.auto.conf"
+        return 1
+    fi
+    pgtwin_pguser_chmod 600 "${PGDATA}/postgresql.auto.conf"
 }
 
 # Finalize standby configuration after pg_rewind or pg_basebackup
@@ -5496,40 +5534,27 @@ create_replication_slot() {
 finalize_standby_config() {
     local primary_host="$1"
     local rep_user="$2"
-    local app_name
-    local pgpass_file
-
-    get_application_name
-    app_name="$APPLICATION_NAME"
-
-    ensure_pgpass
-    pgpass_file="$PGPASS_FILE"
 
     if [ -z "$primary_host" ] || [ -z "$rep_user" ]; then
         ocf_log err "finalize_standby_config: Missing required parameters (host='${primary_host}', user='${rep_user}')"
         return 1
     fi
 
-    if [ $? -ne 0 ]; then
-        ocf_log err "finalize_standby_config: Cannot ensure .pgpass file"
-        return 1
-    fi
-
-    ocf_log info "Finalizing standby configuration: primary=${primary_host}, user=${rep_user}, app_name=${app_name}"
+    ocf_log info "Finalizing standby configuration: primary=${primary_host}, user=${rep_user}"
 
     # Check if PostgreSQL is running
     if pgsql_is_running; then
         ocf_log warn "PostgreSQL is running during finalization - using ALTER SYSTEM (prefer to avoid this)"
 
         # Use ALTER SYSTEM if PostgreSQL is already running
-        run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"ALTER SYSTEM SET primary_conninfo = 'host=${primary_host} port=${OCF_RESKEY_pgport} user=${rep_user} application_name=${app_name} sslmode=prefer passfile=${pgpass_file}${REMOTE_CONNINFO}'\"" >/dev/null 2>&1
+        sql_local "ALTER SYSTEM SET primary_conninfo = '$(standby_conninfo "${primary_host}" "${rep_user}")'" >/dev/null
 
         if [ $? -ne 0 ]; then
             ocf_log err "Failed to set primary_conninfo via ALTER SYSTEM"
             return 1
         fi
 
-        run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"ALTER SYSTEM SET primary_slot_name = '${OCF_RESKEY_slot_name}'\"" >/dev/null 2>&1
+        sql_local "ALTER SYSTEM SET primary_slot_name = '${OCF_RESKEY_slot_name}'" >/dev/null
 
         if [ $? -ne 0 ]; then
             ocf_log err "Failed to set primary_slot_name via ALTER SYSTEM"
@@ -5537,7 +5562,7 @@ finalize_standby_config() {
         fi
 
         # Reload configuration
-        run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c 'SELECT pg_reload_conf()'" >/dev/null 2>&1
+        sql_local "SELECT pg_reload_conf()" >/dev/null
 
         ocf_log info "Standby configuration updated via ALTER SYSTEM and reloaded (the walreceiver reconnects with the new primary_conninfo)"
     else
@@ -5545,20 +5570,7 @@ finalize_standby_config() {
 
         # Preferred method: Direct file update when PostgreSQL is stopped
         # This overwrites pg_basebackup -R generated config to ensure correctness
-        run_as_pguser sh -c "cat > ${PGDATA}/postgresql.auto.conf" <<EOF
-# Do not edit this file manually!
-# It will be overwritten by the ALTER SYSTEM command.
-primary_conninfo = 'host=${primary_host} port=${OCF_RESKEY_pgport} user=${rep_user} application_name=${app_name} sslmode=prefer passfile=${pgpass_file}${REMOTE_CONNINFO}'
-primary_slot_name = '${OCF_RESKEY_slot_name}'
-EOF
-
-        if [ $? -ne 0 ]; then
-            ocf_log err "Failed to write postgresql.auto.conf"
-            return 1
-        fi
-
-        pgtwin_pguser_chmod 600 "${PGDATA}/postgresql.auto.conf"
-
+        write_standby_conf "${primary_host}" "${rep_user}" || return 1
         ocf_log info "postgresql.auto.conf updated successfully"
     fi
 
@@ -5707,7 +5719,7 @@ preserve_diverged() {
     fi
 
     # At least the WAL segments from the start point on (pg_waldump reads them)
-    segsize=$(run_as_pguser "${PG_CONTROLDATA}" "${PGDATA}" 2>/dev/null | sed -n 's/^Bytes per WAL segment: *//p')
+    segsize=$(controldata_field "Bytes per WAL segment")
     if [ -n "$start" ] && [ -n "$rtli" ] && [ "${segsize:-0}" -gt 0 ] 2>/dev/null; then
         per=$(( 0x100000000 / segsize ))
         startseg=$(printf '%08X%08X%08X' "$rtli" $(( $(lsn_num "$start") / segsize / per )) $(( $(lsn_num "$start") / segsize % per )))
@@ -5742,12 +5754,8 @@ recover_standby() {
     local mode="$2"        # "basebackup-only": skip pg_rewind (WAL already gone)
     local rc
     local rep_user
-    local app_name
 
     rep_user=$(get_replication_user)
-
-    get_application_name
-    app_name="$APPLICATION_NAME"
 
     ocf_log info "Attempting to recover standby from primary ${primary_host} using replication user '${rep_user}'"
 
@@ -5797,8 +5805,7 @@ recover_standby() {
 
             # Test connectivity before attempting pg_rewind
             ocf_log debug "Testing connectivity to ${primary_host} as ${rep_user}"
-            run_as_pguser env ${REMOTE_PGENV} PGPASSFILE="${pgpass_file}" ${PSQL} -X -h "${primary_host}" -p "${OCF_RESKEY_pgport}" -U "${rep_user}" -d postgres -Atc "SELECT 1" >/dev/null 2>&1
-            if [ $? -ne 0 ]; then
+            if ! PGPASSFILE="${pgpass_file}" sql_remote "${primary_host}" "${rep_user}" "SELECT 1" >/dev/null 2>&1; then
                 ocf_log warn "Cannot connect to primary ${primary_host} as ${rep_user}, pg_rewind will likely fail"
             fi
 
@@ -5992,7 +5999,7 @@ start_async_basebackup() {
 
         # Get primary server version
         local primary_version_full primary_version_rc
-        primary_version_full=$(run_as_pguser env ${REMOTE_PGENV} ${PSQL} -X -h ${primary_host} -p ${OCF_RESKEY_pgport} -U ${rep_user} -d postgres -Atc "SHOW server_version" 2>&1)
+        primary_version_full=$(sql_remote "${primary_host}" "${rep_user}" "SHOW server_version" 2>&1)
         primary_version_rc=$?
         primary_version_full=$(echo "$primary_version_full" | head -1)
 
@@ -6092,7 +6099,7 @@ EOF
     # The command prefix that runs pg_basebackup as that user: setpriv on the
     # host, podman exec in container mode (the container must run already)
     local as_pguser="setpriv --reuid=${pguid} --regid=${pggid} --clear-groups"
-    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+    if container_mode_on; then
         pgtwin_container_up || {
             ocf_log err "Cannot start the container for pg_basebackup"
             return 1
@@ -6324,9 +6331,7 @@ disable_sync_replication() {
     mark_peer_unsynced || return 1
     ocf_log info "Disabling synchronous replication due to standby failure"
 
-    # Update postgresql.auto.conf to disable sync replication
-    run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"ALTER SYSTEM SET synchronous_standby_names = ''\"" >/dev/null 2>&1
-    run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"SELECT pg_reload_conf()\"" >/dev/null 2>&1
+    set_sync_names ''
 
     ocf_log info "Synchronous replication disabled"
 }
@@ -6334,9 +6339,7 @@ disable_sync_replication() {
 enable_sync_replication() {
     ocf_log info "Enabling synchronous replication (standby connected)"
 
-    # Update postgresql.auto.conf to enable sync replication
-    run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"ALTER SYSTEM SET synchronous_standby_names = '*'\"" >/dev/null 2>&1
-    run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -c \"SELECT pg_reload_conf()\"" >/dev/null 2>&1
+    set_sync_names '*'
 
     ocf_log info "Synchronous replication enabled"
 }
@@ -6390,13 +6393,13 @@ pgsql_notify() {
                 stopped="${OCF_RESKEY_CRM_meta_notify_stop_uname}"
                 for n in $stopped; do
                     [ "$n" = "$me" ] && continue
-                    peer_app="${peer_app:+${peer_app},}'$(echo "${n%%.*}" | tr '-' '_')'"
+                    peer_app="${peer_app:+${peer_app},}'$(node_app_name "$n")'"
                 done
                 if [ -z "$peer_app" ]; then
                     ocf_log info "Post-stop notification: no peer instance stopped (${stopped:-none}), synchronous replication unchanged"
                 else
-                    run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT pg_terminate_backend(pid) FROM pg_stat_replication WHERE application_name IN (${peer_app})\"" >/dev/null 2>&1
-                    remaining=$(run_as_pguser sh -c "${PSQL} -X -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND application_name NOT IN (${peer_app})\"" 2>/dev/null)
+                    sql_local "SELECT pg_terminate_backend(pid) FROM pg_stat_replication WHERE application_name IN (${peer_app})" >/dev/null
+                    remaining=$(sql_local "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND application_name NOT IN (${peer_app})")
                     if [ "$remaining" = "0" ]; then
                         ocf_log info "Post-stop notification: standby on ${stopped} stopped (confirmed by the cluster), its walsender ended"
                         disable_sync_replication
@@ -6414,7 +6417,7 @@ pgsql_notify() {
 pgsql_validate() {
     # Check binaries (container mode: they are in the image, checked when the
     # container is created)
-    if [ "${OCF_RESKEY_container_mode}" != "true" ] && [ "${OCF_RESKEY_container_mode}" != "yes" ]; then
+    if ! container_mode_on; then
         check_binary "${PGCTL}"
         check_binary "${PSQL}"
         check_binary "${PG_CONTROLDATA}"
@@ -6423,10 +6426,7 @@ pgsql_validate() {
     check_binary xmllint
     check_binary pgrep
 
-    pair_config_valid || return $OCF_ERR_CONFIGURED
-    conn_require_auth_valid || return $OCF_ERR_CONFIGURED
-    isolation_params_valid || return $OCF_ERR_CONFIGURED
-    conn_require_auth_supported || return $OCF_ERR_CONFIGURED
+    parameters_valid || return $OCF_ERR_CONFIGURED
     if [ -z "${OCF_RESKEY_conn_require_auth}" ]; then
         ocf_log info "conn_require_auth is not set: connections to other nodes accept a server without authentication (set it before production, QUICKSTART production checklist)"
     fi
@@ -6478,7 +6478,7 @@ pgsql_validate() {
     fi
 
     # Validate container mode configuration (v1.6.5)
-    if [ "${OCF_RESKEY_container_mode}" = "true" ] || [ "${OCF_RESKEY_container_mode}" = "yes" ]; then
+    if container_mode_on; then
         # The container library is only loaded from OCF_FUNCTIONS_DIR (1.8.6:
         # no more /tmp fallback)
         if ! type pgtwin_container_exec_as_pguser >/dev/null 2>&1; then
