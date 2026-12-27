@@ -33,6 +33,7 @@ get_cluster_node_name() { echo "$FAKE_ME"; }
 ocf_log() { :; }
 OCF_RESKEY_rep_mode=sync
 unsynced_attr() { echo pgtwin-unsynced-test; }
+record_alone_start() { :; }
 node_unsynced_since() { :; }
 crm_attribute() { echo "crm_attribute $*" >> "$STORE/attr.log"; }
 STORE=$(mktemp -d); trap 'rm -rf "$STORE"' EXIT
