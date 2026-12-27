@@ -6,7 +6,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 AGENT="$HERE/../pgtwin"
 extract() { awk -v name="$1" '$0 ~ "^"name"\\(\\) \\{" { p=1 } p { print } p && /^}/ { p=0 }' "$AGENT"; }
-for f in promotion_alone_blocked note_streamed_as_member; do
+for f in streamed_this_run promotion_alone_blocked note_streamed_as_member; do
     code=$(extract $f); [ -n "$code" ] || { echo "FAIL: $f not found in agent"; exit 1; }
     eval "$code"
 done
@@ -20,6 +20,7 @@ alone_ok_file() { echo "$(dirname "${PGDATA}")/.pgtwin_last_primary_async"; }
 streamed_flag() { echo "${HA_RSCTMP}/pgtwin-${OCF_RESOURCE_INSTANCE%%:*}.streamed"; }
 alone_override_attr() { echo "pgtwin-promote-alone-${OCF_RESOURCE_INSTANCE%%:*}"; }
 get_cluster_node_name() { echo pg-a; }
+cluster_run_id() { echo "$FAKE_RUN"; }
 pgtwin_peer_member() { [ -n "$FAKE_PEER" ] && echo "$FAKE_PEER"; }
 node_unsynced_since() { echo "$FAKE_UNSYNCED"; }
 crm_attribute() { echo "$FAKE_OVERRIDE"; }
@@ -27,7 +28,7 @@ ocf_log() { :; }
 
 fail=0
 check() { if [ "$2" = "$3" ]; then echo "PASS: $1"; else echo "FAIL: $1 (expected '$2', got '$3')"; fail=$((fail + 1)); fi; }
-reset() { rm -rf "$HA_RSCTMP" "$(alone_ok_file)"; FAKE_PEER=; FAKE_UNSYNCED=; FAKE_OVERRIDE=; OCF_RESKEY_rep_mode=sync; }
+reset() { rm -rf "$HA_RSCTMP" "$(alone_ok_file)"; FAKE_PEER=; FAKE_UNSYNCED=; FAKE_OVERRIDE=; FAKE_RUN=100-5000; OCF_RESKEY_rep_mode=sync; }
 
 reset; promotion_alone_blocked; check "alone, standby at boot -> blocked" 0 $?
 reset; FAKE_PEER=pg-b; promotion_alone_blocked; check "peer is a member -> data-state comparison decides" 1 $?
@@ -50,6 +51,18 @@ reset; date +%s > "$(alone_ok_file)"; FAKE_PEER=pg-b; note_streamed_as_member
 # Reboot: HA_RSCTMP is empty again
 reset; FAKE_PEER=pg-b; note_streamed_as_member; rm -rf "$HA_RSCTMP"; FAKE_PEER=; promotion_alone_blocked
 check "streamed before a reboot -> blocked after it" 0 $?
+# Only the cluster was restarted on this node: the flag is still there, but from an earlier run
+reset; FAKE_PEER=pg-b; note_streamed_as_member; FAKE_RUN=200-9000; FAKE_PEER=; promotion_alone_blocked
+check "streamed before a restart of the cluster -> blocked after it" 0 $?
+FAKE_PEER=pg-b; note_streamed_as_member; FAKE_PEER=; promotion_alone_blocked
+check "streamed again in the new run -> eligible" 1 $?
+# Flag of an older version (empty file)
+reset; mkdir -p "$HA_RSCTMP"; : > "$(streamed_flag)"; promotion_alone_blocked; check "empty flag of an older version -> blocked" 0 $?
+FAKE_PEER=pg-b; note_streamed_as_member; FAKE_PEER=; promotion_alone_blocked; check "written again by the next monitor -> eligible" 1 $?
+# The real cluster_run_id: stable for one process, "unknown" without pacemakerd
+eval "$(extract cluster_run_id)"
+pgrep() { echo $$; }; a=$(cluster_run_id); check "run id is PID and start time" "$$-$(awk '{print $22}' /proc/$$/stat)" "$a"
+pgrep() { return 1; }; check "no pacemakerd -> unknown" unknown "$(cluster_run_id)"
 
 [ $fail -eq 0 ] && echo "ALL PASSED" || echo "$fail FAILED"
 exit $fail

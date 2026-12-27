@@ -360,8 +360,9 @@ may be promoted only if nobody can have written after it (`promotion_alone_block
    `synchronous_standby_names` (start path). Demoted at a shutdown with the peer not streaming and recorded:
    `.pgtwin_last_primary_async` (written before anything in the demote can fail, removed by a promote and by
    streaming as a member).
-2. Or it has been a healthy, unrecorded standby of the peer **as a cluster member** since it booted
-   (`$HA_RSCTMP/pgtwin-<rsc>.streamed`, gone after a reboot). That is an ordinary failover, 9.2 applies.
+2. Or it has been a healthy, unrecorded standby of the peer **as a cluster member** in this run of Pacemaker
+   (`$HA_RSCTMP/pgtwin-<rsc>.streamed` holds PID and start time of `pacemakerd`; not valid after a restart
+   of the cluster or a reboot). That is an ordinary failover, 9.2 applies.
    Streaming without the peer as member does not count: dmkif's finding E blocked only corosync, the rebooted
    standby streamed asynchronously from a primary whose record it could not see.
 

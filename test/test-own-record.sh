@@ -5,6 +5,10 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 AGENT="$HERE/../pgtwin"
 extract() { awk -v name="$1" '$0 ~ "^"name"\\(\\) \\{" { p=1 } p { print } p && /^}/ { p=0 }' "$AGENT"; }
+# shared functions of the agent, not faked
+for f in container_mode_on sql_local sql_remote sync_standby_streams node_app_name controldata controldata_field clear_unsynced; do
+    eval "$(extract $f)"
+done
 code=$(extract clear_own_unsynced_if_peer_follows); [ -n "$code" ] || { echo "FAIL: function not found in agent"; exit 1; }
 eval "$code"
 grep -q 'clear_own_unsynced_if_peer_follows "$app"' "$AGENT" || { echo "FAIL: not called from clear_peer_unsynced_if_synced"; exit 1; }
@@ -15,7 +19,7 @@ PSQL="$STORE/fake-psql"; printf '#!/bin/sh\necho "$FAKE_SYNC_COUNT"\n' > "$PSQL"
 run_as_pguser() { "$@"; }
 unsynced_attr() { echo "pgtwin-unsynced-postgres-db"; }
 get_cluster_node_name() { echo pg-b; }
-node_unsynced_since() { [ -f "$STORE/rec.$1" ] && cat "$STORE/rec.$1"; }
+node_attr() { [ -f "$STORE/rec.$1" ] && cat "$STORE/rec.$1"; }
 crm_attribute() { local n=""; while [ $# -gt 0 ]; do [ "$1" = "-N" ] && n="$2"; [ "$1" = "-D" ] && rm -f "$STORE/rec.$n"; shift; done; }
 ocf_log() { :; }
 export FAKE_SYNC_COUNT

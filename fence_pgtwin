@@ -24,7 +24,7 @@
 #
 # Copyright: same license as pgtwin (GPL-2.0-or-later)
 
-VERSION="1.8.7"
+VERSION="1.8.8"
 
 action="reboot"; target=""; delay=5; ping_count=5; ping_interval=2
 extra_addresses=""; gateway_attribute=""
@@ -122,7 +122,7 @@ EOF
 
 # Addresses of node $1: corosync ring addresses plus extra_addresses
 node_addresses() {
-    local node="$1" idx
+    local node="${1//./\\.}" idx
     if command -v corosync-cmapctl >/dev/null 2>&1; then
         idx=$(corosync-cmapctl -b nodelist.node 2>/dev/null | \
               sed -n "s/^nodelist\.node\.\([0-9]*\)\.name (str) = ${node}\$/\1/p" | head -1)
@@ -137,6 +137,17 @@ is_member() {
     crm_node -l 2>/dev/null | awk -v n="$1" '$2 == n && $3 == "member" { f=1 } END { exit !f }'
 }
 
+# True (0) if ping can tell "no answer" from "not asked": it works on this
+# node, and every name resolves. Otherwise a living node would look dead.
+can_ask() {
+    local a
+    ping -n -q -c 1 -W 1 127.0.0.1 >/dev/null 2>&1 || { log err "ping does not work on this node (127.0.0.1): not confirming"; return 1; }
+    for a in $1; do
+        case "$a" in *:*) continue ;; *[!0-9.]*) ;; *) continue ;; esac
+        getent ahosts "$a" >/dev/null 2>&1 || { log err "cannot resolve ${a}: not confirming (use IP addresses or /etc/hosts)"; return 1; }
+    done
+}
+
 # True (0) if any address answers at least one of $1 pings
 any_address_answers() {
     local count="$1" addrs="$2" a pids="" rc=1 p
@@ -149,13 +160,14 @@ any_address_answers() {
 }
 
 # Seconds after which a stalled node has cut itself off: the largest timeout of
-# the stallguard resources in the CIB (default 10) plus 2; 0 without stallguard
+# the stallguard resources in the CIB (default 10) plus 2; 0 without stallguard.
+# Returns 1 if the configuration cannot be read: no answer is not "no stallguard".
 stallguard_wait() {
-    local ids id v max=0
-    ids=$(cibadmin -Q --xpath '//primitive[@type="stallguard"]' 2>/dev/null | \
-          sed -n 's/.*<primitive [^>]*id="\([^"]*\)".*/\1/p' | sort -u)
+    local cib ids id v max=0
+    cib=$(cibadmin -Q -o resources 2>/dev/null) && [ -n "$cib" ] || return 1
+    ids=$(sed -n '/<primitive [^>]*type="stallguard"/s/.*<primitive [^>]*id="\([^"]*\)".*/\1/p' <<< "$cib" | sort -u)
     for id in $ids; do
-        v=$(crm_resource -r "$id" -g timeout 2>/dev/null)
+        v=$(crm_resource -r "$id" -g timeout 2>/dev/null) || return 1
         v=${v%s}; v=${v%%.*}
         case "$v" in ""|*[!0-9]*) v=10 ;; esac
         [ "$v" -gt "$max" ] && max=$v
@@ -243,13 +255,18 @@ if is_member "$target"; then
     log err "${target} is a member of this cluster partition again: not confirming"
     exit 1
 fi
+can_ask "$addrs" || exit 1
 if any_address_answers "$ping_count" "$addrs"; then
     log err "${target} answers on at least one address: it is alive, not confirming (operator: stonith_admin --confirm ${target} once it is really down)"
     exit 1
 fi
 # The target stood still before it left the membership, so waiting from the
 # start of this check is on the safe side
-remaining=$(( $(stallguard_wait) - (SECONDS - started) ))
+if ! wait_s=$(stallguard_wait); then
+    log err "cannot read the cluster configuration (stallguard timeout): not confirming"
+    exit 1
+fi
+remaining=$(( wait_s - (SECONDS - started) ))
 if [ "$remaining" -gt 0 ]; then
     log info "waiting ${remaining}s more: a stalled ${target} must have cut itself off (stallguard)"
     sleep "$remaining"

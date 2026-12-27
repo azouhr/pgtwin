@@ -8,7 +8,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 AGENT="$HERE/../pgtwin"
 
-code=$(awk '/^get_safe_synchronous_standby_names\(\) \{/ { p=1 } p { print } p && /^}/ { p=0 }' "$AGENT")
+code=$(awk '/^get_safe_synchronous_standby_names\(\) \{/ { p=1 } p { print } p && /^}/ { p=0 }' "$AGENT"); code="$code"$'\n'"$(awk '/^cluster_xml\(\) \{/ { p=1 } p { print } p && /^}/ { p=0 }' "$AGENT")"
 [ -n "$code" ] || { echo "FAIL: get_safe_synchronous_standby_names not found in agent"; exit 1; }
 eval "$code"
 
@@ -21,6 +21,7 @@ xmllint() {   # first call asks for the clone id, second for the Unpromoted node
 }
 run_as_pguser() { printf '%s' "$CONNECTED"; }
 PSQL=psql
+for f in sql_local node_app_name; do eval "$(sed -n "/^$f() {/,/^}/p" "$AGENT")"; done
 OCF_RESOURCE_INSTANCE="pgtwin-pg:0"; OCF_RESKEY_pgport=5432
 
 pass=0; fail=0

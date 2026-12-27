@@ -5,7 +5,149 @@
   overcommitted host, long live migration) is cut off the network by an expiring nftables permission and then
   reset, before it can serve outdated data as a second primary. See `doc/STALLGUARD.md`.
 - `fence_pgtwin` reads the `timeout` of `stallguard` from the cluster configuration, if there is one, and
-  confirms not before a stalled node must have cut itself off.
+  confirms not before a stalled node must have cut itself off. If it cannot read the configuration, it refuses.
+
+## [1.8.8] - 2026-12-27
+
+Release notes: `releasenotes/RELEASE_v1.8.8.md`. With contributions by dmkif (PR #22, PR #23, `fix/promote-fenced-survivor`).
+
+### Security
+- **The PostgreSQL user could run commands as root** in two ways (any database superuser has the rights of that user):
+  - The background shell of pg_basebackup, which runs as root, contained the replication user and host from `.pgpass`
+    as part of its code. They are now passed as variables.
+  - Numbers read from state files in a directory of the PostgreSQL user went into shell arithmetic, which runs command
+    substitutions hidden in a value. They must now be digits (`is_uint`). pgtwin-migrate 2.1.3: the same for the
+    results of three queries.
+- **`fence_pgtwin` confirmed a node as dead that it had not been able to ask**: an address that does not resolve, or a
+  `ping` that does not work at all, counted as "no answer". Both now refuse the confirmation.
+
+### Added
+- **A former primary keeps what it acknowledged alone after a split brain (`preserve_diverged`, default `true`).**
+  Two nodes cannot tell a dead peer from a cut connection. If every link between them fails while both keep
+  running, both may acknowledge commits; when they meet again pg_rewind (or the pg_basebackup fallback) silently
+  dropped the former primary's commits after the timelines split.
+  - Before a primary acknowledges commits without its standby (`mark_peer_unsynced`, all three paths to async) it
+    writes time, timeline and WAL position to `/var/lib/pgtwin/<resource>.alone` (root only); if it cannot, it
+    stays synchronous. The record goes where the CIB marker goes (peer in sync again, clean stop), and also when
+    the peer streams as synchronous standby (the CIB marker may be lost in a partition).
+  - Only a former primary with that record is checked: a node that crashed or froze while synchronous never
+    acknowledged anything alone (no false alarm after a crash under load or with autovacuum running).
+  - At the start of `recover_standby` (pg_rewind and pg_basebackup alike, whatever the cluster state) it asks
+    `pg_rewind --dry-run` for the split point and counts the COMMIT records after it, on the record's timeline (also
+    a standby that promoted during the split and lost). Not from the record's position: commits that waited for
+    the standby when the primary turned asynchronous were written before it and acknowledged by the switch.
+  - If there are any: `SPLIT BRAIN` in the log, permanent node attribute `pgtwin-diverged-commits`, copy of the data
+    directory to `PGDATA.diverged.<timestamp>` (as the PostgreSQL user, under `.partial` until complete, one copy
+    per data state). Above `preserve_diverged_limit_mb` (default 4096, the copy runs inside the start operation) or
+    with less than twice the size free, only the WAL from the start point on is kept.
+  - **Disk usage:** the agent never removes copies. They hold all data outside every backup and deletion rule
+    (GDPR); remove them once recovered and clear the attribute
+    (`crm_attribute -N <node> -n pgtwin-diverged-commits -l forever -D`). Older copies are reported.
+  - No copy if the database has tablespaces or `pg_wal` is a link: the copy would share these files with the live
+    database, and starting it destroyed them (lab). Only the WAL is kept then.
+  - The copy gets at most a third of the operation's timeout; if it takes longer, only the WAL is kept.
+  - The commits are counted in a pipe (245 MB of WAL took 1.3 GB of memory in a shell variable).
+  - How to read the copy: "Rows kept after a split brain" in QUICKSTART.md. Test: `test/test-preserve-diverged.sh`.
+
+### Changed
+- **Repeated code in `pgtwin` moved into functions.** All queries go through `sql_local` and `sql_remote` (about 70
+  places), without a shell in between: one process less per query and no nested quoting. Also `controldata_field`,
+  `write_standby_conf` (three copies of the standby configuration), `node_app_name`, `container_mode_on`,
+  `estimate_size_from_primary`, `parameters_valid`, `stop_container`. Local queries always use the database `postgres`.
+- `synchronous_commit=remote_write` with `rep_mode=sync` now gives a warning, and the recommendation is `on`. With
+  `remote_write` a commit is acknowledged before the standby has it on disk. Test: `test/test-synchronous-commit.sh`.
+- QUICKSTART.md: clear a move only when the VIP is up; what makes planned moves slower.
+
+### Fixed
+- **A replication slot above 500 MB was dropped whatever `max_slot_wal_keep_size` said**, and the standby rebuilt: the
+  slot was compared with the size of the database `postgres` alone, usually a few MB. It is now the size of all
+  databases; the same for the disk space estimate before a first pg_basebackup. `bc` is no longer needed.
+- **Other distributions:** `pg_controldata` and one `psql` were called without `pg_bindir` (not in `PATH` with the
+  packages of postgresql.org); `.pgpass` was expected in `/var/lib/pgsql` instead of the home of the PostgreSQL user;
+  `crm_resource` and the container library had fixed paths. The package now requires `xmllint`, `hostname`, `pgrep`,
+  `ping` and `getent` by file, and `validate-all` checks for the tools.
+- Found while merging the copies:
+  - The divergence checks at start and demote were skipped without a message if `pg_controldata` is not in `PATH`.
+  - A demote wrote the parameter `pgpassfile` into `primary_conninfo`, not the copy that the PostgreSQL user can read.
+    It now also fails if the standby configuration cannot be written.
+  - The search for a primary in `node_list` before a demote asked without the replication user and never got an answer.
+  - `container_mode=yes` was taken as "off" when the container is started and stopped; `1` and `on` everywhere in the
+    agent. All four now mean the same as `true`.
+- `psql` runs with `-X`: a `.psqlrc` of the PostgreSQL user could change the output the agent reads.
+- **A former primary that came back right after a failover could skip `pg_rewind`** (dmkif, 1.8.7). It asked the
+  new primary for the timeline of its last checkpoint. The first checkpoint after a promotion is spread over
+  minutes, and until it was done the new primary reported the timeline it had left: both looked equal, the former
+  primary started as standby and failed with "new timeline forked off ... before current recovery point" until
+  the monitor gave up on it. The next start failed the same way, and Pacemaker kept the node out until
+  `failure-timeout` (5 minutes). The check at start, the check at demote and the comparison before a promotion now ask
+  for the timeline the primary writes on. Test: `test/test-peer-timeline.sh`.
+
+- **No primary after the old one was fenced and stayed away** (dmkif, branch `fix/promote-fenced-survivor`). Two causes:
+  - The guard from v1.6.14 refused the promotion of a lone standby that has `synchronous_standby_names` set. A former
+    primary that rejoined without `pg_rewind` still has it. The guard is removed; `promotion_alone_blocked` covers the
+    case it was made for. It also refused after the operator had released the node with `pgtwin-promote-alone-...`.
+  - A standby that lost replication shortly before the primary left the cluster made itself ineligible and stayed so.
+    With fencing, a peer that is offline and clean now counts as "no primary there".
+- **A standby could be promoted with old data after only its cluster had been restarted.** "Has followed the peer" was
+  remembered until the next reboot. If the cluster was stopped on the standby (no reboot), the primary went on
+  alone and then failed for good, the standby was promoted on its next start, without the commits made
+  meanwhile. It now has to have followed the peer since the cluster was started on this node, otherwise it waits for the
+  peer or for the operator ("A node that starts alone" in QUICKSTART.md). Tests: `test/test-promote-alone.sh`,
+  `test/test-cold-start-eligible.sh`.
+
+### One look per run
+- **The monitor asks once and keeps the answer in shell variables for that run.** On the primary one run used to
+  start 5 `crm_mon`, 5 `crm_attribute` and 7 local `psql`, on the standby 2, 5 and 8; now it is one `crm_mon`,
+  one `cibadmin` (all node attributes) and one local `psql` with a combined query. The promotion score and the
+  replication failure counter are written only when they change. Every run asks everything again.
+  Not from a variable: the state of the peer, the check before relaxing to asynchronous, anything a loop waits for.
+  If the combined query fails, the monitor asks one by one as before. If the check of the peer took longer than 2 s,
+  the local state is read again.
+- `.pgpass` and the name of the peer are looked up once per monitor, promote and demote.
+- New unit test `test/test-one-look.sh`.
+
+### Fast planned switchover
+- **A planned switchover (`crm resource move`, `crm node standby`) takes about 9 s instead of about 40 s**
+  (lab, 1 vCPU nodes, writer through the VIP, 0 acknowledged writes lost; measurements in the pull request).
+  Causes of the old duration and the changes:
+  - The promotion ran the full safety checks (discovery of the peer, connect timeouts while the old primary is
+    already down). Now the demote records the clean shutdown of the old primary (timeline, shutdown checkpoint,
+    time) in the private attrd attribute `pgtwin-handover-lsn-<resource>` (`attrd_updater -p`, never in the
+    CIB). The standby promotes without further checks only if the record is from the last 120 s, it is on the
+    same timeline and it has received WAL past that checkpoint (`handover_complete`), i.e. it holds every
+    commit of the old primary. In any other case the normal checks run. The record is removed when its node
+    starts as primary (the start fails if it cannot be removed) or is promoted again.
+  - Every CIB change during a transition aborts it, and the new transition repeats notifications and waits for
+    monitors: the handover uses attrd only, and the promotion score is left alone after a handover (there is no
+    stale primary to win against).
+  - The demote discovered the "promoted node" while it was itself still primary (finds itself, then timeouts):
+    in a pair whose peer is a cluster member, the standby follows the peer directly.
+  - The demote started PostgreSQL again as standby even when the node is stopped in the same transition
+    (`crm node standby`): the pre-demote notification now tells the demote, which only writes the standby
+    configuration.
+  - The standby start inside the demote skipped nothing: it now skips the timeline discovery, the slot check on
+    the primary, the configuration check and the cold-start ranking (all checked before, no primary runs).
+  - `snapshot_pg_logs` ran one `stat` per log file (seconds with a thousand rotated files): one `find`.
+  - Node name, PostgreSQL user ids and the Pacemaker node list are looked up once per agent run.
+- **Clients of the old primary reconnect at once after a planned switchover (tickle ACKs).** Pacemaker stops the
+  VIP before the demote, so the FIN/RST that PostgreSQL sends to its clients at the stop leaves from an address
+  the node no longer has and is lost. A pooled client with a request in flight then waited on TCP retransmission
+  backoff (lab: 6 of 10 moves 14.5-14.8 s, although the new primary was writable after about 8 s). The demote
+  now records the client connections of the VIP (`ss`) in the private attrd attribute `pgtwin-tickle-<resource>`;
+  once the VIP is up on the new primary, `tickle_tcp` (resource-agents) sends each of them an ACK from the VIP,
+  the client answers with a challenge ACK, the new primary resets it and the client reconnects. Best effort:
+  needs the `vip` parameter (IPv4), `ss`, `ip` and `tickle_tcp`; otherwise clients fall back to TCP
+  retransmission as before. New dependency `iproute2`.
+  Known issue: `tickle_tcp` of resource-agents 4.18.0 built with LTO (openSUSE) sends every packet with a wrong
+  TCP checksum (strict-aliasing bug in `uint16_checksum()`); clients drop them and the tickle has no effect,
+  the same as for `portblock`'s tickle. Fix: ClusterLabs/resource-agents PR #2238. Lab with that fix, one
+  pooled connection: move 6.7-7.2 s in 8 of 8 runs (gap equals the time until the new primary is writable),
+  standby 6.0-11.7 s in 4 runs, 0 acknowledged rows lost.
+- New unit tests `test/test-handover.sh` and `test/test-tickle.sh`.
+- The checks of the standby start are skipped only in a switchover, not when a stale primary is demoted.
+- QUICKSTART "Client connections: set a keepalive": long-lived connections could hang for two hours after a
+  switchover. The tickle ACKs do not reliably prevent it (packet loss, stateful firewalls); a keepalive in the
+  client does.
 
 ## [1.8.7] - 2026-12-08
 

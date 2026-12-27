@@ -7,7 +7,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 AGENT="$HERE/../pgtwin"
 extract() { awk -v name="$1" '$0 ~ "^"name"\\(\\) \\{" { p=1 } p { print } p && /^}/ { p=0 }' "$AGENT"; }
-for f in short_node_name pacemaker_node_names pgtwin_pair_nodes pair_config_problem pgtwin_peer \
+for f in cluster_xml short_node_name pacemaker_node_names pgtwin_pair_nodes pair_config_problem pgtwin_peer \
          pgtwin_peer_member pgtwin_peer_host resolve_cluster_node_to_hostname mark_peer_unsynced; do
     code=$(extract $f); [ -n "$code" ] || { echo "FAIL: $f not found in agent"; exit 1; }
     eval "$code"
@@ -33,6 +33,7 @@ get_cluster_node_name() { echo "$FAKE_ME"; }
 ocf_log() { :; }
 OCF_RESKEY_rep_mode=sync
 unsynced_attr() { echo pgtwin-unsynced-test; }
+record_alone_start() { :; }
 node_unsynced_since() { :; }
 crm_attribute() { echo "crm_attribute $*" >> "$STORE/attr.log"; }
 STORE=$(mktemp -d); trap 'rm -rf "$STORE"' EXIT

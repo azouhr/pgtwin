@@ -929,9 +929,20 @@ sudo tail -f /var/lib/pgsql/data/log/postgresql-*.log
 # Move primary to specific node
 sudo crm resource move postgres-clone <node_name>
 
+# Wait until the VIP runs on <node_name>
+sudo crm_mon -1 | grep vip
+
 # ALWAYS clear after move!
 sudo crm resource clear postgres-clone
 ```
+
+Clear only once the VIP is up on the new node. Cleared earlier, Pacemaker can move the primary straight back to the
+node that the location constraints prefer.
+
+A move takes about 8 s in our lab, of which PostgreSQL needs about 100 disk syncs (shutdown, start as standby,
+promotion). On a disk with slow syncs it takes longer: with 60 ms instead of 12 ms per sync it was 12-13 s. In the lab
+the cause was TRIM on the SSD of the virtualization host (btrfs with `discard=async`). If moves vary, compare `sync=` and
+`total=` of the "checkpoint complete" lines in the PostgreSQL log.
 
 ### Check Replication Lag
 
@@ -1129,7 +1140,7 @@ Before deploying to production, verify:
     stays on the other ring (`corosync-cfgtool -s`)
   - Replication lag monitored (<1 second normal)
   - VIP migration verified
-  - Client reconnection tested
+  - Client reconnection tested, with long-lived connections (see "Client connections: set a keepalive")
 
 - ☑ **Monitoring**
   - Cluster status monitoring configured
@@ -1160,6 +1171,39 @@ The standby switches its `primary_conninfo` with its next monitor (reload, the w
 cannot authenticate afterwards it is handled like any standby that cannot stream (stopped, see the monitoring
 items above). To remove the parameter use `crm resource param postgres-db delete conn_require_auth` in the same
 procedure.
+
+### Client connections: set a keepalive
+
+**Every client with a long-lived connection (pools, k3s/kine) needs a TCP keepalive.** When the VIP moves, the old
+primary can no longer tell its clients that their connection has ended. A client that waits for an answer at that
+moment has nothing to send, so TCP does not notice either: with the usual defaults it hangs for two hours. With a
+keepalive the client asks, the new primary does not know the connection and resets it, and the client reconnects.
+
+For libpq clients, in the connection string:
+
+```
+keepalives_idle=2 keepalives_interval=1 keepalives_count=3 tcp_user_timeout=5000 connect_timeout=2
+```
+
+`tcp_user_timeout` (ms) covers the other case, a client whose request is still unanswered at TCP level. For
+clients without such options, `net.ipv4.tcp_keepalive_time`, `_intvl` and `_probes` on the client machine set the
+defaults for every connection that uses keepalive at all (not tested here).
+
+Lab, planned switchover, 20 connections with one insert every 0.1 s, one or two runs each (2026-12-27):
+
+| | hung until the end of the test (about 28 s) | back after |
+|---|---|---|
+| libpq defaults | 15 of 20 | 9 to 14 s |
+| with the settings above | 0 of 20 | 7.5 to 7.9 s |
+| defaults, 20% packet loss | 8 of 20 | up to 18 s |
+| settings above, 20% packet loss | 0 of 20 | 10 s on average, up to 18 s |
+
+pgtwin also sends a wake-up packet (tickle ACK) to the clients of the old primary. It is a second chance, not a
+replacement: it can get lost, and a stateful firewall in between drops it.
+
+Stopping the VIP only after the demote lets the old primary close its connections itself. It is not recommended:
+clients reconnect to the restarted standby in between, the switchover took 13 to 14 s instead of 8 s without packet
+loss, and with packet loss a client still hung.
 
 ### Quorum in a two-node cluster
 
@@ -1232,6 +1276,24 @@ crm_attribute -N <node> -n pgtwin-unsynced-postgres-db -l forever -D
 
 and Pacemaker promotes that node.
 
+### Rows kept after a split brain
+
+A former primary that acknowledged commits alone and has to follow another primary now keeps them first
+(`preserve_diverged`). The log says `SPLIT BRAIN`, and the node attribute `pgtwin-diverged-commits` holds the number of
+commits (or `unknown`). To look at the copy, start it on another port, without network, archiving or replication:
+
+```bash
+C=$(ls -d /var/lib/pgsql/data.diverged.* | grep -v pg_wal | tail -1)
+sudo -u postgres rm -f $C/standby.signal $C/postmaster.pid
+sudo -u postgres pg_ctl -D $C -w -o "-p 5999 -c listen_addresses='' -c archive_mode=off -c synchronous_standby_names='' -c primary_conninfo=''" start
+sudo -u postgres psql -p 5999            # compare, then pg_dump the missing rows
+sudo -u postgres pg_ctl -D $C -w stop
+```
+
+Afterwards remove the copy (it holds all data) and the attribute:
+`crm_attribute -N <node> -n pgtwin-diverged-commits -l forever -D`. With tablespaces, or if `pg_wal` is a link, there is
+only the WAL (`data.diverged.<time>.pg_wal`, readable with `pg_waldump`).
+
 ### Choosing the primary by hand
 
 pgtwin refuses an automatic promotion whenever the node might miss commits that were acknowledged elsewhere. If
@@ -1247,6 +1309,10 @@ other node has and this one lacks (it is rewound or rebuilt when it rejoins).
 | A fence is not confirmed (no fence device reaches the other node) | only if the other node is really down: `stonith_admin --confirm <other>` |
 | Both nodes ran as primary after a full partition | before the partition heals, stop the side to discard (`crm cluster stop` there) and start it again only after the heal (started while still cut off, it would be promoted alone again); it is rewound and its commits since the partition are lost. Without this, after the heal the node promoted last stays primary automatically |
 | Alone without gateway (`isolation_action=demote`, "Alone without gateway") | restore the gateway, or `crm resource param postgres-db set isolation_action none` |
+
+Two rows can apply at once: a standby whose cluster was stopped while the primary went on is often "recorded as not in
+sync" and also "alone". Then run both commands. To see what is set on `<node>`:
+`crm_attribute -N <node> -n pgtwin-unsynced-postgres-db -l forever -G`.
 
 Check the data first: `sudo -u postgres pg_controldata /var/lib/pgsql/data | grep -E "TimeLineID|checkpoint location"`
 on both nodes (higher timeline, then higher location = newer data).
@@ -1326,8 +1392,8 @@ only if nobody can have written after it:
 
 - it was **primary running asynchronously** when it went down (it had recorded the standby as not in sync, so
   the standby could not be promoted after it), or
-- it has been a healthy, unrecorded standby of the peer since it booted, both cluster members (an ordinary
-  failover).
+- it has been a healthy, unrecorded standby of the peer, both cluster members, since the cluster was started on
+  this node (an ordinary failover).
 
 In every other case (it was a standby, or a primary still waiting for its standby) it starts as standby, is no
 promotion candidate and logs "This node is alone ...". As soon as the other node joins, pgtwin compares timeline
