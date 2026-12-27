@@ -14,6 +14,7 @@ done
 eval "$(grep -E '^HANDOVER_MAX_AGE=' "$AGENT")"
 [ -n "$HANDOVER_MAX_AGE" ] || { echo "FAIL: HANDOVER_MAX_AGE not found"; exit 1; }
 grep -q 'handover_complete; then' "$AGENT" || { echo "FAIL: handover_complete not used by the promote"; exit 1; }
+grep -q '^    PGTWIN_DEMOTE_START=$peer_streaming$' "$AGENT" || { echo "FAIL: demote without a streaming peer skips the checks of the start"; exit 1; }
 grep -q 'if ! handover_clear_own; then' "$AGENT" || { echo "FAIL: start as primary does not check handover_clear_own"; exit 1; }
 
 STORE=$(mktemp -d); trap 'rm -rf "$STORE"' EXIT

@@ -5096,9 +5096,11 @@ primary_conninfo = 'host=${primary_host} port=${OCF_RESKEY_pgport} user=${rep_us
 primary_slot_name = '${OCF_RESKEY_slot_name}'
 EOF
 
-    # Start as standby. The timeline check above already ran and the peer is
-    # promoted only after this demote: the start skips its discovery steps.
-    PGTWIN_DEMOTE_START=true
+    # Start as standby. In a switchover (the peer streamed until the stop) the
+    # peer is promoted only after this demote: the start skips its discovery
+    # steps. Not for a stale primary, whose peer may be primary already: if the
+    # timeline check above could not reach it, the start has to check again.
+    PGTWIN_DEMOTE_START=$peer_streaming
     pgsql_start
     rc=$?
     PGTWIN_DEMOTE_START=false
