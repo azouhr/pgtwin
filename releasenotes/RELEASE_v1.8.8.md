@@ -82,9 +82,9 @@ mode). This showed a few more errors, among them: the divergence checks were ski
 
 | Test | Result |
 |---|---|
-| Planned switchover, 6 moves with the last three builds | 7.5 to 7.7 s (4), 8.7 s and 10.6 s until new connections worked; no acknowledged rows lost |
-| PostgreSQL killed on the primary | 15.5 s, no rows lost |
-| Primary reset (power) | 20.4 s, no rows lost, back in sync 56 s after the reset |
+| Planned switchover, 8 moves with the last four builds | 7.5 to 8.7 s (7) and 10.6 s until new connections worked; no acknowledged rows lost |
+| PostgreSQL killed on the primary | 15.4 s, no rows lost |
+| Primary reset (power) | 18.2 s, no rows lost, back in sync 51 s after the reset |
 | Rolling update from 1.8.7, moves with mixed versions in both directions | no rows lost; 20 to 30 s, fast only when both nodes have 1.8.8 |
 | Only the cluster restarted on the standby, primary then lost | not promoted; 70 of 70 rows after the primary returned (1.8.7: 20 of 70) |
 | Fenced primary stays away (two cases) | promoted after 14 s and 24 s (1.8.7: never) |
