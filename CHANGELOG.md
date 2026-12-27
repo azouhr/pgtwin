@@ -9,6 +9,19 @@
   `failure-timeout` (5 minutes). The check at start, the check at demote and the comparison before a promotion now ask
   for the timeline the primary writes on. Test: `test/test-peer-timeline.sh`.
 
+- **No primary after the old one was fenced and stayed away** (dmkif, branch `fix/promote-fenced-survivor`). Two causes:
+  - The guard from v1.6.14 refused the promotion of a lone standby that has `synchronous_standby_names` set. A former
+    primary that rejoined without `pg_rewind` still has it. The guard is removed; `promotion_alone_blocked` covers the
+    case it was made for. It also refused after the operator had released the node with `pgtwin-promote-alone-...`.
+  - A standby that lost replication shortly before the primary left the cluster made itself ineligible and stayed so.
+    With fencing, a peer that is offline and clean now counts as "no primary there".
+- **A standby could be promoted with old data after only its cluster had been restarted.** "Has followed the peer" was
+  remembered until the next reboot. If the cluster was stopped on the standby (no reboot), the primary went on
+  alone and then failed for good, the standby was promoted on its next start, without the commits made
+  meanwhile. It now has to have followed the peer since the cluster was started on this node, otherwise it waits for the
+  peer or for the operator ("A node that starts alone" in QUICKSTART.md). Tests: `test/test-promote-alone.sh`,
+  `test/test-cold-start-eligible.sh`.
+
 ### One look per run
 - **The monitor asks once and keeps the answer in shell variables for that run.** On the primary one run used to
   start 5 `crm_mon`, 5 `crm_attribute` and 7 local `psql`, on the standby 2, 5 and 8; now it is one `crm_mon`,

@@ -1359,8 +1359,8 @@ only if nobody can have written after it:
 
 - it was **primary running asynchronously** when it went down (it had recorded the standby as not in sync, so
   the standby could not be promoted after it), or
-- it has been a healthy, unrecorded standby of the peer since it booted, both cluster members (an ordinary
-  failover).
+- it has been a healthy, unrecorded standby of the peer, both cluster members, since the cluster was started on
+  this node (an ordinary failover).
 
 In every other case (it was a standby, or a primary still waiting for its standby) it starts as standby, is no
 promotion candidate and logs "This node is alone ...". As soon as the other node joins, pgtwin compares timeline

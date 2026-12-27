@@ -1210,13 +1210,34 @@ start_rebuild_standby() {
 #     peer was never a promotion candidate after that. Running primary: an empty
 #     synchronous_standby_names (start path). Demoted at a shutdown: alone_ok_file.
 #   - it has been a healthy, unrecorded standby of the peer while both were
-#     cluster members since this node booted (streamed_flag, in HA_RSCTMP and
-#     therefore gone after a reboot): an ordinary failover, the record rules apply.
+#     cluster members in this run of Pacemaker (streamed_flag, valid only with
+#     the cluster_run_id it was written with; also gone after a reboot): an
+#     ordinary failover, the record rules apply. Not across a restart of the
+#     cluster on this node: meanwhile the peer may have gone on alone, and its
+#     record of that is only in its own CIB.
 # Any other state (standby or primary/sync when it went down) is not eligible:
 # the peer may have been promoted later. Once the peer is a member again, the
 # data-state comparison decides. Operator override: alone_override_attr.
 alone_ok_file() { echo "$(dirname "${PGDATA}")/.pgtwin_last_primary_async"; }
 streamed_flag() { echo "${HA_RSCTMP:-/run/resource-agents}/pgtwin-${OCF_RESOURCE_INSTANCE%%:*}.streamed"; }
+# This run of Pacemaker on this node: PID and start time of pacemakerd. "unknown"
+# if it cannot be determined; the flag then counts until the reboot.
+cluster_run_id() {
+    local pid st
+    pid=$(pgrep -o -x pacemakerd 2>/dev/null)
+    st=$(cat "/proc/${pid:-none}/stat" 2>/dev/null) || { echo unknown; return 0; }
+    set -- ${st##*) }
+    echo "${pid}-${20}"
+}
+
+# Has this node followed the peer in this run of the cluster?
+streamed_this_run() {
+    local id=""
+    [ -f "$(streamed_flag)" ] || return 1
+    read -r id < "$(streamed_flag)"
+    [ -n "$id" ] && [ "$id" = "$(cluster_run_id)" ]
+}
+
 alone_override_attr() { echo "pgtwin-promote-alone-${OCF_RESOURCE_INSTANCE%%:*}"; }
 
 # Standby monitor, replication healthy: remember that this node followed the
@@ -1224,12 +1245,12 @@ alone_override_attr() { echo "pgtwin-promote-alone-${OCF_RESOURCE_INSTANCE%%:*}"
 # state (this node now follows a primary, its own last writes are superseded).
 note_streamed_as_member() {
     [ "${OCF_RESKEY_rep_mode}" = "sync" ] || return 0
-    [ -f "$(streamed_flag)" ] && [ ! -e "$(alone_ok_file)" ] && return 0
+    streamed_this_run && [ ! -e "$(alone_ok_file)" ] && return 0
     [ -n "$(pgtwin_peer_member)" ] || return 0
     [ -z "$(node_unsynced_since "$(get_cluster_node_name)")" ] || return 0
-    if [ ! -f "$(streamed_flag)" ]; then
+    if ! streamed_this_run; then
         mkdir -p "$(dirname "$(streamed_flag)")" 2>/dev/null
-        touch "$(streamed_flag)" 2>/dev/null
+        cluster_run_id > "$(streamed_flag)" 2>/dev/null
     fi
     rm -f "$(alone_ok_file)" 2>/dev/null
 }
@@ -1240,7 +1261,7 @@ promotion_alone_blocked() {
     local me ov mark
     [ "${OCF_RESKEY_rep_mode}" = "sync" ] || return 1
     [ -n "$(pgtwin_peer_member)" ] && return 1
-    [ -f "$(streamed_flag)" ] && return 1
+    streamed_this_run && return 1
     [ -f "$(alone_ok_file)" ] && return 1
     me=$(get_cluster_node_name)
     ov=$(crm_attribute -N "$me" -n "$(alone_override_attr)" -l reboot -G -q 2>/dev/null)
@@ -4730,8 +4751,8 @@ check_promotion_safety() {
     # primary keeps it when it rejoins without pg_rewind), so the guard refused a
     # survivor whose peer had been fenced. The case it was written for, a cold
     # start after a double failure with the former standby booting first, is
-    # covered by promotion_alone_blocked in pgsql_promote (no streamed flag and no
-    # alone_ok file after a reboot).
+    # covered by promotion_alone_blocked in pgsql_promote (no valid streamed flag
+    # and no alone_ok file after a restart of the node or of its cluster).
 
     # Data-state guard: a stale standby must not win against a peer that holds
     # newer data (staggered shutdown of both nodes, see promotion_decision)
