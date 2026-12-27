@@ -126,7 +126,7 @@ sudo -u postgres psql -c "SHOW synchronous_standby_names;"  # For sync: '*' or n
 ### Manual Failover
 
 ```bash
-# Move primary to specific node
+# Move primary to specific node (planned switchover, the fastest way)
 sudo crm resource move postgres-clone psql2
 
 # Watch failover happen
@@ -135,6 +135,19 @@ watch -n 2 'sudo crm status'
 # CRITICAL: Always clear move constraint after!
 sudo crm resource clear postgres-clone
 ```
+
+A planned switchover hands over without the promotion checks when the old primary shut down cleanly and
+the standby has received its shutdown checkpoint (log lines `handover: recorded clean shutdown` on the old
+primary, `handover: ... promoting without further checks` on the new one). The record is the private attrd
+attribute `pgtwin-handover-lsn-<resource>` (`attrd_updater -Q -A -n pgtwin-handover-lsn-<resource>`); it is
+not in the CIB. If the condition is not met (no streaming standby, unclean stop, record older than 120 s,
+other timeline), the promotion runs the normal checks. The node clocks must agree within a few seconds (NTP).
+
+Clients of the old primary are reset as soon as the VIP is up on the new primary (tickle ACKs): the demote
+records the established connections to the VIP (`ss`) in the private attrd attribute
+`pgtwin-tickle-<resource>`, and the new primary sends each of them an ACK with `tickle_tcp` (resource-agents).
+Without it a client with a request in flight waits on TCP retransmission for seconds after the switchover.
+Needs the `vip` parameter (IPv4 address); log lines `tickle: recorded ...` and `tickle: sent tickle ACKs ...`.
 
 ### Automatic Failover (Simulate)
 

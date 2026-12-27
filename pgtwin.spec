@@ -26,6 +26,7 @@ BuildArch:      noarch
 Requires:       pacemaker >= 3.0
 Requires:       postgresql-server >= 17
 Requires:       resource-agents
+Requires:       iproute2
 Requires:       bash
 Requires:       gawk
 Requires:       grep

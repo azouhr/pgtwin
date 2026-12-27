@@ -9,6 +9,45 @@
   `failure-timeout` (5 minutes). The check at start, the check at demote and the comparison before a promotion now ask
   for the timeline the primary writes on. Test: `test/test-peer-timeline.sh`.
 
+### Fast planned switchover
+- **A planned switchover (`crm resource move`, `crm node standby`) takes about 9 s instead of about 40 s**
+  (lab, 1 vCPU nodes, writer through the VIP, 0 acknowledged writes lost; measurements in the pull request).
+  Causes of the old duration and the changes:
+  - The promotion ran the full safety checks (discovery of the peer, connect timeouts while the old primary is
+    already down). Now the demote records the clean shutdown of the old primary (timeline, shutdown checkpoint,
+    time) in the private attrd attribute `pgtwin-handover-lsn-<resource>` (`attrd_updater -p`, never in the
+    CIB). The standby promotes without further checks only if the record is from the last 120 s, it is on the
+    same timeline and it has received WAL past that checkpoint (`handover_complete`), i.e. it holds every
+    commit of the old primary. In any other case the normal checks run. The record is removed when its node
+    starts as primary (the start fails if it cannot be removed) or is promoted again.
+  - Every CIB change during a transition aborts it, and the new transition repeats notifications and waits for
+    monitors: the handover uses attrd only, and the promotion score is left alone after a handover (there is no
+    stale primary to win against).
+  - The demote discovered the "promoted node" while it was itself still primary (finds itself, then timeouts):
+    in a pair whose peer is a cluster member, the standby follows the peer directly.
+  - The demote started PostgreSQL again as standby even when the node is stopped in the same transition
+    (`crm node standby`): the pre-demote notification now tells the demote, which only writes the standby
+    configuration.
+  - The standby start inside the demote skipped nothing: it now skips the timeline discovery, the slot check on
+    the primary, the configuration check and the cold-start ranking (all checked before, no primary runs).
+  - `snapshot_pg_logs` ran one `stat` per log file (seconds with a thousand rotated files): one `find`.
+  - Node name, PostgreSQL user ids and the Pacemaker node list are looked up once per agent run.
+- **Clients of the old primary reconnect at once after a planned switchover (tickle ACKs).** Pacemaker stops the
+  VIP before the demote, so the FIN/RST that PostgreSQL sends to its clients at the stop leaves from an address
+  the node no longer has and is lost. A pooled client with a request in flight then waited on TCP retransmission
+  backoff (lab: 6 of 10 moves 14.5-14.8 s, although the new primary was writable after about 8 s). The demote
+  now records the client connections of the VIP (`ss`) in the private attrd attribute `pgtwin-tickle-<resource>`;
+  once the VIP is up on the new primary, `tickle_tcp` (resource-agents) sends each of them an ACK from the VIP,
+  the client answers with a challenge ACK, the new primary resets it and the client reconnects. Best effort:
+  needs the `vip` parameter (IPv4), `ss`, `ip` and `tickle_tcp`; otherwise clients fall back to TCP
+  retransmission as before. New dependency `iproute2`.
+  Known issue: `tickle_tcp` of resource-agents 4.18.0 built with LTO (openSUSE) sends every packet with a wrong
+  TCP checksum (strict-aliasing bug in `uint16_checksum()`); clients drop them and the tickle has no effect,
+  the same as for `portblock`'s tickle. Fix: ClusterLabs/resource-agents PR #2238. Lab with that fix, one
+  pooled connection: move 6.7-7.2 s in 8 of 8 runs (gap equals the time until the new primary is writable),
+  standby 6.0-11.7 s in 4 runs, 0 acknowledged rows lost.
+- New unit tests `test/test-handover.sh` and `test/test-tickle.sh`.
+
 ## [1.8.7] - 2026-12-08
 
 Release notes: `releasenotes/RELEASE_v1.8.7.md`. Container mode contributed by dmkif (PR #21).
