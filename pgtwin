@@ -877,7 +877,7 @@ mark_peer_unsynced() {
 clear_own_unsynced_if_peer_follows() {
     local app="$1" me since n
     me=$(get_cluster_node_name)
-    since=$(node_unsynced_since "$me")
+    since=$(node_attr "$me" "$(unsynced_attr)" forever)
     [ -n "$since" ] || return 0
     n=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum')\"" 2>/dev/null)
     [ "$n" -gt 0 ] 2>/dev/null || return 0
@@ -900,7 +900,7 @@ clear_peer_unsynced_if_synced() {
     # cold start or lone restart (lab 2026-11-12: no candidate at all).
     clear_own_unsynced_if_peer_follows "$app"
 
-    [ -n "$(node_unsynced_since "$peer")" ] || return 0
+    [ -n "$(node_attr "$peer" "$(unsynced_attr)" forever)" ] || return 0
     target_file="$(dirname "${PGDATA}")/.pgtwin_unsynced_target"
     if [ ! -s "$target_file" ]; then
         res=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT pg_current_wal_lsn() FROM pg_stat_replication WHERE application_name = '${app}' AND state = 'streaming' AND sync_state IN ('sync', 'quorum') LIMIT 1\"" 2>/dev/null)
@@ -1224,6 +1224,7 @@ alone_override_attr() { echo "pgtwin-promote-alone-${OCF_RESOURCE_INSTANCE%%:*}"
 # state (this node now follows a primary, its own last writes are superseded).
 note_streamed_as_member() {
     [ "${OCF_RESKEY_rep_mode}" = "sync" ] || return 0
+    [ -f "$(streamed_flag)" ] && [ ! -e "$(alone_ok_file)" ] && return 0
     [ -n "$(pgtwin_peer_member)" ] || return 0
     [ -z "$(node_unsynced_since "$(get_cluster_node_name)")" ] || return 0
     if [ ! -f "$(streamed_flag)" ]; then
@@ -1360,20 +1361,14 @@ short_node_name() { echo "${1%%.*}"; }
 
 # All node names of the Pacemaker cluster, as Pacemaker spells them, any state
 pacemaker_node_names() {
-    # Demote and promote fill PGTWIN_NODE_NAMES once per run (see
-    # cache_node_names): the configured nodes do not change within one action.
+    # Filled once per run (pgtwin_need): the configured nodes do not change
+    # within one action.
     if [ -n "${PGTWIN_NODE_NAMES:-}" ]; then
         printf '%s\n' $PGTWIN_NODE_NAMES
         return 0
     fi
-    crm_mon --as-xml 2>/dev/null | xmllint --xpath "//nodes/node/@name" - 2>/dev/null | \
+    cluster_xml | xmllint --xpath "//nodes/node/@name" - 2>/dev/null | \
         sed 's/ *name="\([^"]*\)"/\1\n/g' | grep -v '^$'
-}
-
-# Cache the configured node names for the rest of this agent run. Called at
-# the start of demote and promote, which otherwise run crm_mon several times.
-cache_node_names() {
-    PGTWIN_NODE_NAMES=$(pacemaker_node_names | tr '\n' ' ')
 }
 
 # Print the nodes of this pair, one per line. Returns 1 if undetermined.
@@ -1415,6 +1410,10 @@ pair_config_problem() {
 # crm_attribute -N and crm_mon). Returns 1 and prints nothing if undetermined.
 pgtwin_peer() {
     local me e peer="" n=0 k
+    if [ -n "${PGTWIN_PEER:-}" ]; then
+        echo "$PGTWIN_PEER"
+        return 0
+    fi
     me=$(short_node_name "$(get_cluster_node_name)")
     for e in $(pgtwin_pair_nodes); do
         [ "$(short_node_name "$e")" = "$me" ] && continue
@@ -1635,9 +1634,13 @@ stale_primary_check() {
     [ "$(peer_recovery_state "$peer")" = "f" ] || return 1
     peer_host=$(resolve_cluster_node_to_hostname "$peer")
     peer_state=$(query_data_state "$peer_host") || return 1
-    local_state=$(query_data_state "") || return 1
     p_tli=${peer_state%% *}
-    l_tli=${local_state%% *}
+    # The timeline of a running primary cannot change
+    l_tli="${PGLOCAL_TLI:-}"
+    if [ -z "$l_tli" ]; then
+        local_state=$(query_data_state "") || return 1
+        l_tli=${local_state%% *}
+    fi
     if [ "$p_tli" -gt "$l_tli" ]; then
         echo "$l_tli $p_tli"
         return 0
@@ -1654,8 +1657,9 @@ get_safe_synchronous_standby_names() {
 
     # STEP 1: Get Unpromoted nodes from cluster (expected standbys)
     # Find the clone resource that contains this primitive resource
-    local primitive_resource="${OCF_RESOURCE_INSTANCE%%:*}"
-    local clone_resource=$(crm_mon --as-xml 2>/dev/null | \
+    local primitive_resource="${OCF_RESOURCE_INSTANCE%%:*}" xml
+    xml=$(cluster_xml)
+    local clone_resource=$(echo "$xml" | \
         xmllint --xpath "string(//clone[resource/@id='${primitive_resource}']/@id)" - 2>/dev/null)
 
     if [ -z "$clone_resource" ]; then
@@ -1667,7 +1671,7 @@ get_safe_synchronous_standby_names() {
 
     ocf_log debug "Primitive resource: ${primitive_resource}, Clone resource: ${clone_resource}"
 
-    local expected_standbys=$(crm_mon --as-xml 2>/dev/null | \
+    local expected_standbys=$(echo "$xml" | \
         xmllint --xpath "//clone[@id='${clone_resource}']/resource[@role='Unpromoted']/node/@name" - 2>/dev/null | \
         sed 's/name="//g; s/"//g')
 
@@ -1679,8 +1683,13 @@ get_safe_synchronous_standby_names() {
 
     # STEP 2: Get actually connected standbys from PostgreSQL
     # Query pg_stat_replication for connected application_names with state='streaming'
-    local connected_standbys=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \
-        \"SELECT application_name FROM pg_stat_replication WHERE state = 'streaming'\"" 2>/dev/null)
+    local connected_standbys
+    if [ -n "${PGLOCAL_AT:-}" ]; then
+        connected_standbys="$PGLOCAL_STREAMING"
+    else
+        connected_standbys=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \
+            \"SELECT application_name FROM pg_stat_replication WHERE state = 'streaming'\"" 2>/dev/null)
+    fi
 
     if [ -z "$connected_standbys" ]; then
         ocf_log warn "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓"
@@ -1862,6 +1871,113 @@ pgtwin_run_cache() {
     PGTWIN_NODE_NAME=$(crm_node -n 2>/dev/null) || PGTWIN_NODE_NAME=""
 }
 
+# --- One look per run -------------------------------------------------------
+# Every agent run is a process of its own, so a shell variable has the right
+# lifetime: filled in this run, gone with it. Rules:
+# - pgtwin_need is called in the main shell, never inside $(...): a variable
+#   filled in a subshell is lost. Reading it in a subshell is fine.
+# - A failed lookup is not kept. Every reader falls back to the live lookup.
+# - Never from a variable: what a loop waits for, the state of the peer, and the
+#   cluster state behind an irreversible step (relaxing to async, promotion).
+
+# pgtwin_need <name>...: fill PGTWIN_<name>, at most once per run
+pgtwin_need() {
+    local name var v
+    for name in "$@"; do
+        var="PGTWIN_${name}"
+        [ -n "${!var:-}" ] && continue
+        v=""
+        case "$name" in
+            REP_CREDS)   v=$(parse_pgpass) || v="" ;;
+            CLUSTER_XML) v=$(crm_mon --as-xml 2>/dev/null) || v="" ;;
+            NODE_NAMES)  v=$(pacemaker_node_names | tr '\n' ' ') ;;
+            PEER)        v=$(pgtwin_peer) || v="" ;;
+            ATTRS)       v=$(pgtwin_read_attrs) || v="" ;;
+        esac
+        [ -n "$v" ] && printf -v "$var" '%s' "$v"
+    done
+    return 0
+}
+
+# All node attributes of the CIB in one query, one per line:
+# <node>|<reboot or forever>|<name>|<value>
+pgtwin_read_attrs() {
+    local xml
+    xml=$(cibadmin -Q 2>/dev/null) || return 1
+    echo "$xml" | awk '
+        function a(n,  m) { if (!match($0, " " n "=\"[^\"]*\"")) return ""; m = substr($0, RSTART, RLENGTH); sub(/^[^"]*"/, "", m); sub(/"$/, "", m); return m }
+        /<node_state /            { node = a("uname"); life = ""; next }
+        /<node /                  { node = a("uname"); life = "forever"; if (/\/>/) node = ""; next }
+        /<\/node>|<\/node_state>/ { node = ""; next }
+        /<transient_attributes/   { life = "reboot"; next }
+        /<\/transient_attributes>/ { life = ""; next }
+        /<utilization/            { util = 1 }
+        /<\/utilization>/         { util = 0 }
+        /<nvpair / && node != "" && life != "" && !util { print node "|" life "|" a("name") "|" a("value") }
+        /<\/cib>/                 { print "end|||" }' | grep .
+}
+
+# node_attr <node> <name> <reboot|forever>: value of a node attribute, from the
+# variable if this run has read them, otherwise live
+node_attr() {
+    local all key
+    if [ -z "${PGTWIN_ATTRS:-}" ]; then
+        crm_attribute -N "$1" -n "$2" -l "$3" -G -q 2>/dev/null
+        return
+    fi
+    all=$'\n'"$PGTWIN_ATTRS"$'\n'
+    key=$'\n'"$1|$3|$2|"
+    case "$all" in
+        *"$key"*) all=${all#*"$key"}; echo "${all%%$'\n'*}" ;;
+        *) return 1 ;;
+    esac
+}
+
+# crm_mon output: the copy of this run if there is one, otherwise live
+cluster_xml() {
+    if [ -n "${PGTWIN_CLUSTER_XML:-}" ]; then
+        printf '%s\n' "$PGTWIN_CLUSTER_XML"
+    else
+        crm_mon --as-xml 2>/dev/null
+    fi
+}
+
+# Everything the monitor asks its own PostgreSQL, in one query. Fills PGLOCAL_*
+# (main shell only); returns 1 and leaves them unset if the query failed.
+pgtwin_read_local() {
+    local row sep=$'\x1f' slot="${OCF_RESKEY_slot_name}"
+    unset PGLOCAL_AT PGLOCAL_RECOVERY PGLOCAL_TLI PGLOCAL_SYNC_NAMES PGLOCAL_SLOT_MB PGLOCAL_N_SYNC \
+          PGLOCAL_N_STREAMING PGLOCAL_STREAMING PGLOCAL_ARCHIVE_MODE PGLOCAL_ARCHIVE_FAILED \
+          PGLOCAL_ARCHIVE_LAST PGLOCAL_WALRECEIVER PGLOCAL_SLOT_STATE
+    row=$(run_as_pguser ${PSQL} -p ${OCF_RESKEY_pgport} -At -F "$sep" -c "SELECT pg_is_in_recovery(),
+        ${PRIMARY_TIMELINE_SQL},
+        current_setting('synchronous_standby_names'),
+        CASE WHEN NOT pg_is_in_recovery() THEN (SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) / 1024 / 1024 FROM pg_replication_slots WHERE slot_name = '${slot}') END,
+        (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND sync_state IN ('sync', 'quorum')),
+        (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'),
+        (SELECT string_agg(translate(application_name, E'\\n\\x1e\\x1f', '???'), E'\\x1e') FROM pg_stat_replication WHERE state = 'streaming'),
+        current_setting('archive_mode'),
+        (SELECT failed_count FROM pg_stat_archiver),
+        (SELECT last_failed_time FROM pg_stat_archiver),
+        (SELECT status FROM pg_stat_wal_receiver LIMIT 1),
+        CASE WHEN pg_is_in_recovery() THEN (${STANDBY_SLOT_SQL//@SLOT@/$slot}) END,
+        'end'" 2>/dev/null) || return 1
+    case "$row" in [tf]"$sep"*"$sep"end) ;; *) return 1 ;; esac
+    IFS="$sep" read -r PGLOCAL_RECOVERY PGLOCAL_TLI PGLOCAL_SYNC_NAMES PGLOCAL_SLOT_MB PGLOCAL_N_SYNC \
+        PGLOCAL_N_STREAMING PGLOCAL_STREAMING PGLOCAL_ARCHIVE_MODE PGLOCAL_ARCHIVE_FAILED \
+        PGLOCAL_ARCHIVE_LAST PGLOCAL_WALRECEIVER PGLOCAL_SLOT_STATE _ <<< "$row"
+    PGLOCAL_STREAMING=${PGLOCAL_STREAMING//$'\x1e'/$'\n'}
+    PGLOCAL_AT=$(date +%s)
+    return 0
+}
+
+# Read the local state again if it is older than 2 s (a slow probe of the peer
+# came in between), so that no decision rests on an old view
+pgtwin_local_recent() {
+    [ -n "${PGLOCAL_AT:-}" ] || return 0
+    [ $(( $(date +%s) - PGLOCAL_AT )) -le 2 ] || pgtwin_read_local
+}
+
 # Parse .pgpass file to get replication credentials
 # Format: host:port:database:username:password
 parse_pgpass() {
@@ -1953,13 +2069,15 @@ parse_pgpass() {
 
 # Get replication user from .pgpass or default
 get_replication_user() {
-    local creds=$(parse_pgpass)
+    local creds="${PGTWIN_REP_CREDS:-}"
+    [ -n "$creds" ] || creds=$(parse_pgpass)
     echo "$creds" | cut -d: -f1
 }
 
 # Get replication host from .pgpass or node list
 get_replication_host() {
-    local creds=$(parse_pgpass)
+    local creds="${PGTWIN_REP_CREDS:-}"
+    [ -n "$creds" ] || creds=$(parse_pgpass)
     local rep_host=$(echo "$creds" | cut -d: -f2)
 
     if [ -z "$rep_host" ] || [ "$rep_host" = "*" ]; then
@@ -2725,13 +2843,19 @@ check_replication_health() {
     # Check if standby is properly replicating from primary
     # Returns 0 if healthy, 1 if unhealthy
 
-    if pgsql_is_promoted; then
-        # Primary doesn't need replication health check
-        return 0
-    fi
+    local wal_receiver_status
+    if [ -n "${PGLOCAL_AT:-}" ]; then
+        [ "$PGLOCAL_RECOVERY" = "f" ] && return 0
+        wal_receiver_status="$PGLOCAL_WALRECEIVER"
+    else
+        if pgsql_is_promoted; then
+            # Primary doesn't need replication health check
+            return 0
+        fi
 
-    # Check if standby is receiving WAL
-    local wal_receiver_status=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT status FROM pg_stat_wal_receiver\"" 2>/dev/null)
+        # Check if standby is receiving WAL
+        wal_receiver_status=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT status FROM pg_stat_wal_receiver\"" 2>/dev/null)
+    fi
 
     if [ "$wal_receiver_status" = "streaming" ]; then
         ocf_log debug "Replication healthy: WAL receiver status = streaming"
@@ -2743,6 +2867,16 @@ check_replication_health() {
         ocf_log warn "Replication unhealthy: WAL receiver status = ${wal_receiver_status}"
         return 1
     fi
+}
+
+# Write the promotion score of this node, but only if it changes: the monitor
+# comes here every few seconds. Without the attributes of this run, always.
+write_promotion_score() {
+    if [ -n "${PGTWIN_ATTRS:-}" ] && [ "$(node_attr "$1" "$2" reboot)" = "$3" ]; then
+        return 0
+    fi
+    crm_attribute -N "$1" -n "$2" -l reboot -v "$3" >/dev/null 2>&1
+    unset PGTWIN_ATTRS
 }
 
 # dmkif (self-healing, see pgtwin#3): dynamically advertise whether this
@@ -2778,11 +2912,14 @@ set_promotion_eligibility() {
 
     # A standby the primary recorded as not in sync may miss acknowledged
     # commits: never a candidate, whatever the caller found (mark_peer_unsynced)
-    if [ "$mode" != "ineligible" ] && [ "$mode" != "primary" ] && [ "$mode" != "promoted" ] && \
-       [ -n "$(node_unsynced_since "$node_name")" ]; then
+    local unsynced=""
+    if [ "$mode" != "ineligible" ] && [ "$mode" != "primary" ] && [ "$mode" != "promoted" ]; then
+        unsynced=$(node_attr "$node_name" "$(unsynced_attr)" forever)
+    fi
+    if [ -n "$unsynced" ]; then
         local umark="$(dirname "${PGDATA}")/.pgtwin_unsynced_logged"
         if [ -z "$(find "$umark" -mmin -5 2>/dev/null)" ]; then
-            ocf_log warn "This node is recorded as not in sync ($(unsynced_attr) since $(node_unsynced_since "$node_name")): not a promotion candidate until it is a synchronous standby again"
+            ocf_log warn "This node is recorded as not in sync ($(unsynced_attr) since ${unsynced}): not a promotion candidate until it is a synchronous standby again"
             pgtwin_write "$umark" < /dev/null
         fi
         mode="ineligible"
@@ -2804,7 +2941,7 @@ set_promotion_eligibility() {
     # (drop_permanent_promotion_score), never before the transient value is in
     # the CIB: in between the node would have no promotion score at all.
     if [ "$mode" = "ineligible" ]; then
-        crm_attribute -N "$node_name" -n "$master_attr" -l reboot -v -INFINITY >/dev/null 2>&1
+        write_promotion_score "$node_name" "$master_attr" -INFINITY
         drop_permanent_promotion_score "$node_name" "$master_attr" "-INFINITY"
     else
         # dmkif: explicit positive floor, not --delete. An unset
@@ -2841,7 +2978,7 @@ set_promotion_eligibility() {
         case "$mode" in
             promoted)
                 peer=$(pgtwin_peer)
-                peer_score=$(crm_attribute -N "$peer" -n "$master_attr" -l reboot -G -q 2>/dev/null)
+                peer_score=$(node_attr "$peer" "$master_attr" reboot)
                 case "$peer_score" in ""|*[!0-9]*) peer_score=$base ;; esac
                 score=$(( peer_score + bonus ))
                 [ "$score" -le "$limit" ] || score=$limit
@@ -2853,16 +2990,22 @@ set_promotion_eligibility() {
                 # 'sync' there, the bonus would otherwise stay forever)
                 local sync_filter="AND sync_state IN ('sync', 'quorum')"
                 [ "${OCF_RESKEY_rep_mode}" = "sync" ] || sync_filter=""
-                synced=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' ${sync_filter}\"" 2>/dev/null)
+                if [ -z "${PGLOCAL_AT:-}" ]; then
+                    synced=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' ${sync_filter}\"" 2>/dev/null)
+                elif [ -n "$sync_filter" ]; then
+                    synced="$PGLOCAL_N_SYNC"
+                else
+                    synced="$PGLOCAL_N_STREAMING"
+                fi
                 # Reset only when the peer is at the base as well: a standby must
                 # never score above its primary, Pacemaker would switch over to it
                 peer=$(pgtwin_peer)
-                peer_score=$(crm_attribute -N "$peer" -n "$master_attr" -l reboot -G -q 2>/dev/null)
+                peer_score=$(node_attr "$peer" "$master_attr" reboot)
                 case "$peer_score" in ""|*[!0-9-]*) peer_score=$base ;; esac
                 if [ -n "$synced" ] && [ "$synced" -gt 0 ] 2>/dev/null && [ "$peer_score" -le "$base" ] 2>/dev/null; then
                     score=$base
                 else
-                    current=$(crm_attribute -N "$node_name" -n "$master_attr" -l reboot -G -q 2>/dev/null)
+                    current=$(node_attr "$node_name" "$master_attr" reboot)
                     case "$current" in
                         ""|*[!0-9]*) score=$base ;;
                         *) score=$current ;;
@@ -2878,7 +3021,7 @@ set_promotion_eligibility() {
                 score=$base
                 ;;
         esac
-        crm_attribute -N "$node_name" -n "$master_attr" -l reboot -v "$score" >/dev/null 2>&1
+        write_promotion_score "$node_name" "$master_attr" "$score"
         drop_permanent_promotion_score "$node_name" "$master_attr" "$score"
     fi
 }
@@ -2889,7 +3032,7 @@ set_promotion_eligibility() {
 # the scheduler demoted the primary (dmkif, upgrade from 1.7.13).
 drop_permanent_promotion_score() {
     local node_name="$1" attr="$2" want="$3" i v
-    crm_attribute -N "$node_name" -n "$attr" -l forever -G -q >/dev/null 2>&1 || return 0
+    node_attr "$node_name" "$attr" forever >/dev/null 2>&1 || return 0
     for i in 1 2 3 4 5 6 7 8 9 10; do
         v=$(crm_attribute -N "$node_name" -n "$attr" -l reboot -G -q 2>/dev/null)
         if [ "$v" = "$want" ]; then
@@ -3017,17 +3160,22 @@ pgsql_monitor() {
         return $OCF_NOT_RUNNING
     fi
 
-    # Try to connect
-    run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -c 'SELECT 1' >/dev/null 2>&1"
-    rc=$?
+    # Ask PostgreSQL everything at once. If that fails, find out whether it
+    # answers at all; the checks below then ask one by one.
+    if ! pgtwin_read_local; then
+        run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -c 'SELECT 1' >/dev/null 2>&1"
+        rc=$?
 
-    if [ $rc -ne 0 ]; then
-        ocf_log err "PostgreSQL is running but not responding to queries"
-        return $OCF_ERR_GENERIC
+        if [ $rc -ne 0 ]; then
+            ocf_log err "PostgreSQL is running but not responding to queries"
+            return $OCF_ERR_GENERIC
+        fi
+        ocf_log debug "Monitor: the combined query failed, asking one by one"
     fi
+    pgtwin_need REP_CREDS CLUSTER_XML NODE_NAMES PEER ATTRS
 
     # Check if promoted or unpromoted
-    if pgsql_is_promoted; then
+    if [ "${PGLOCAL_RECOVERY:-}" = "f" ] || { [ -z "${PGLOCAL_AT:-}" ] && pgsql_is_promoted; }; then
         # Rule 2 (doc/DESIGN_STALL_SAFE_SYNC.md): a primary that has no standby
         # and finds the peer as primary on a higher timeline is the stale one
         # (it stalled or was cut off while the peer was promoted). Stop serving
@@ -3040,6 +3188,7 @@ pgsql_monitor() {
             pgsql_stop
             return $OCF_FAILED_PROMOTED
         fi
+        pgtwin_local_recent
 
         # Relative promotion score of the primary (reset once a standby is in
         # sync); -INFINITY when alone without gateway (isolation_action=demote)
@@ -3055,7 +3204,12 @@ pgsql_monitor() {
         # DYNAMIC UPDATE v1.6.18: Update synchronous_standby_names based on cluster topology
         # This adapts to standbys connecting/disconnecting and cluster changes
         if [ "${OCF_RESKEY_rep_mode}" = "sync" ]; then
-            local current_sync=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SHOW synchronous_standby_names\"" 2>/dev/null)
+            local current_sync
+            if [ -n "${PGLOCAL_AT:-}" ]; then
+                current_sync="$PGLOCAL_SYNC_NAMES"
+            else
+                current_sync=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SHOW synchronous_standby_names\"" 2>/dev/null)
+            fi
 
             # Skip if admin uses advanced syntax (FIRST, ANY)
             if ! echo "$current_sync" | grep -qE '^FIRST |^ANY '; then
@@ -3109,11 +3263,17 @@ pgsql_monitor() {
         fi
 
         # Check for archive failures (can cause cluster to block)
-        local archive_mode=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SHOW archive_mode\"" 2>/dev/null)
+        local archive_mode failed_archives last_failed_time
+        if [ -n "${PGLOCAL_AT:-}" ]; then
+            archive_mode="$PGLOCAL_ARCHIVE_MODE"
+            failed_archives="$PGLOCAL_ARCHIVE_FAILED"
+            last_failed_time="$PGLOCAL_ARCHIVE_LAST"
+        else
+            archive_mode=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SHOW archive_mode\"" 2>/dev/null)
+            failed_archives=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT failed_count FROM pg_stat_archiver\"" 2>/dev/null)
+            last_failed_time=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT last_failed_time FROM pg_stat_archiver WHERE last_failed_time IS NOT NULL\"" 2>/dev/null)
+        fi
         if [ "$archive_mode" = "on" ]; then
-            local failed_archives=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT failed_count FROM pg_stat_archiver\"" 2>/dev/null)
-            local last_failed_time=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"SELECT last_failed_time FROM pg_stat_archiver WHERE last_failed_time IS NOT NULL\"" 2>/dev/null)
-
             if [ -n "$failed_archives" ] && [ "$failed_archives" -gt 0 ]; then
                 if [ -n "$last_failed_time" ]; then
                     ocf_log warn "Archive failures detected: ${failed_archives} total failures, last at ${last_failed_time}"
@@ -3138,6 +3298,7 @@ pgsql_monitor() {
 
         if [ $repl_health -eq 0 ]; then
             # Replication is healthy, reset failure counter
+            [ -n "${PGTWIN_ATTRS:-}" ] && [ "$(node_attr "$(get_cluster_node_name)" postgres-replication-failures reboot || echo 0)" = "0" ] || \
             ocf_run crm_attribute -N $(get_cluster_node_name) -n postgres-replication-failures -v 0 -l reboot 2>/dev/null
 
             # A promotion candidate if the peer is lost later (promotion_alone_blocked)
@@ -3258,11 +3419,16 @@ check_replication_slots() {
     fi
 
     # Get slot size in MB
-    local slot_size=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"
-        SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) / 1024 / 1024
-        FROM pg_replication_slots
-        WHERE slot_name='${OCF_RESKEY_slot_name}'
-    \"" 2>/dev/null)
+    local slot_size
+    if [ -n "${PGLOCAL_AT:-}" ]; then
+        slot_size="$PGLOCAL_SLOT_MB"
+    else
+        slot_size=$(run_as_pguser sh -c "${PSQL} -p ${OCF_RESKEY_pgport} -Atc \"
+            SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) / 1024 / 1024
+            FROM pg_replication_slots
+            WHERE slot_name='${OCF_RESKEY_slot_name}'
+        \"" 2>/dev/null)
+    fi
 
     if [ -z "$slot_size" ] || [ "$slot_size" = "" ]; then
         # Slot doesn't exist or query failed
@@ -3582,6 +3748,9 @@ local_effective_timeline() {
 # a new primary reports the timeline it left, a former primary took that for
 # its own timeline, skipped pg_rewind and could not stream (dmkif, 1.8.7).
 PRIMARY_TIMELINE_SQL="CASE WHEN NOT pg_is_in_recovery() THEN ('x'||substr(pg_walfile_name(pg_current_wal_lsn()),1,8))::bit(32)::int END"
+
+# SQL: what prepare_standby_slot has to do with the slot (@SLOT@) of a standby
+STANDBY_SLOT_SQL="SELECT CASE WHEN NOT pg_is_in_recovery() THEN 'primary' WHEN s.slot_name IS NULL THEN 'missing' WHEN s.active THEN 'active' WHEN s.restart_lsn IS NULL THEN 'recreate' WHEN s.restart_lsn < c.redo_lsn THEN 'advance ' || c.redo_lsn ELSE 'ok' END FROM pg_control_checkpoint() c LEFT JOIN pg_replication_slots s ON s.slot_name = '@SLOT@'"
 
 # Position (LSN) from which the walreceiver of this standby asks the primary
 # for WAL. Running standby: the greater of receive and replay position. After
@@ -4709,7 +4878,7 @@ check_promotion_safety() {
 
 pgsql_promote() {
     local rc
-    cache_node_names
+    pgtwin_need NODE_NAMES PEER REP_CREDS
 
     if pgsql_is_promoted; then
         ocf_log info "PostgreSQL is already promoted"
@@ -4895,7 +5064,7 @@ check_timeline_divergence() {
 
 pgsql_demote() {
     local rc
-    cache_node_names
+    pgtwin_need NODE_NAMES PEER REP_CREDS
     # A node that is no longer primary carries no promotion bonus
     set_promotion_eligibility "eligible"
     local primary_host=""
@@ -5127,9 +5296,12 @@ EOF
 prepare_standby_slot() {
     local slot="${OCF_RESKEY_slot_name}"
     [ -n "$slot" ] || return 0
-    local q="SELECT CASE WHEN NOT pg_is_in_recovery() THEN 'primary' WHEN s.slot_name IS NULL THEN 'missing' WHEN s.active THEN 'active' WHEN s.restart_lsn IS NULL THEN 'recreate' WHEN s.restart_lsn < c.redo_lsn THEN 'advance ' || c.redo_lsn ELSE 'ok' END FROM pg_control_checkpoint() c LEFT JOIN pg_replication_slots s ON s.slot_name = '${slot}'"
     local state
-    state=$(run_as_pguser ${PSQL} -p ${OCF_RESKEY_pgport} -Atc "$q" 2>/dev/null) || return 0
+    if [ -n "${PGLOCAL_AT:-}" ]; then
+        state="$PGLOCAL_SLOT_STATE"
+    else
+        state=$(run_as_pguser ${PSQL} -p ${OCF_RESKEY_pgport} -Atc "${STANDBY_SLOT_SQL//@SLOT@/$slot}" 2>/dev/null) || return 0
+    fi
 
     case "$state" in
         recreate)

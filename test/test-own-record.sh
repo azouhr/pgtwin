@@ -15,7 +15,7 @@ PSQL="$STORE/fake-psql"; printf '#!/bin/sh\necho "$FAKE_SYNC_COUNT"\n' > "$PSQL"
 run_as_pguser() { "$@"; }
 unsynced_attr() { echo "pgtwin-unsynced-postgres-db"; }
 get_cluster_node_name() { echo pg-b; }
-node_unsynced_since() { [ -f "$STORE/rec.$1" ] && cat "$STORE/rec.$1"; }
+node_attr() { [ -f "$STORE/rec.$1" ] && cat "$STORE/rec.$1"; }
 crm_attribute() { local n=""; while [ $# -gt 0 ]; do [ "$1" = "-N" ] && n="$2"; [ "$1" = "-D" ] && rm -f "$STORE/rec.$n"; shift; done; }
 ocf_log() { :; }
 export FAKE_SYNC_COUNT

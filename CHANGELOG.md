@@ -9,6 +9,17 @@
   `failure-timeout` (5 minutes). The check at start, the check at demote and the comparison before a promotion now ask
   for the timeline the primary writes on. Test: `test/test-peer-timeline.sh`.
 
+### One look per run
+- **The monitor asks once and keeps the answer in shell variables for that run.** On the primary one run used to
+  start 5 `crm_mon`, 5 `crm_attribute` and 7 local `psql`, on the standby 2, 5 and 8; now it is one `crm_mon`,
+  one `cibadmin` (all node attributes) and one local `psql` with a combined query. The promotion score and the
+  replication failure counter are written only when they change. Every run asks everything again.
+  Not from a variable: the state of the peer, the check before relaxing to asynchronous, anything a loop waits for.
+  If the combined query fails, the monitor asks one by one as before. If the check of the peer took longer than 2 s,
+  the local state is read again.
+- `.pgpass` and the name of the peer are looked up once per monitor, promote and demote.
+- New unit test `test/test-one-look.sh`.
+
 ### Fast planned switchover
 - **A planned switchover (`crm resource move`, `crm node standby`) takes about 9 s instead of about 40 s**
   (lab, 1 vCPU nodes, writer through the VIP, 0 acknowledged writes lost; measurements in the pull request).
