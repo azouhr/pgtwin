@@ -34,6 +34,7 @@ podman() {
             case "$3" in
                 *State.Pid*) [ "$RUNNING" = true ] && echo $$ ;;
                 *State.Running*) echo "$RUNNING" ;;
+                "{{.Id}}") echo abc ;;
             esac ;;
     esac
     return 0
@@ -72,6 +73,7 @@ check "container: default image registry.opensuse.org/opensuse/postgres:18" \
     '[ "$PGTWIN_CONTAINER_IMAGE" = registry.opensuse.org/opensuse/postgres:18 ]'
 pgtwin_container_ids
 args=$(pgtwin_container_create_args)
+check "container: shared memory of the host, no process limit" 'grep -qx -- "--ipc=host" <<<"$args" && grep -qx -- "--pids-limit=-1" <<<"$args"'
 check "container: runs as host UID/GID" 'grep -qx -- "--user=477:477" <<<"$args"'
 check "container: passwd entry with the host home" 'grep -qx -- "--passwd-entry=postgres:\*:477:477::/var/lib/pgsql:/bin/sh" <<<"$args"'
 check "container: parent of PGDATA mounted, not PGDATA" \
@@ -102,6 +104,16 @@ RUNNING=false; PGTWIN_CTR_PID=""; rm -f "$TMP/nsenter"
 pgtwin_container_up() { echo up >> "$TMP/up"; RUNNING=true; }
 pgtwin_container_exec_as_pguser true
 check "exec: stopped container started once, command ran" '[ "$(wc -l < "$TMP/up")" = 1 ] && [ -s "$TMP/nsenter" ]'
+
+# ---- stopped after Pacemaker at a shutdown of the node ----
+mkdir "$TMP/transient"; PGTWIN_SYSTEMD_TRANSIENT="$TMP/transient"; D="$TMP/transient/libpod-abc.scope.d/50-pgtwin.conf"
+systemctl() { echo "systemctl $*" >> "$TMP/systemctl"; [ "$1" = show ] && echo "Before=$BEFORE"; return 0; }
+BEFORE=""; pgtwin_container_stop_order pg write
+check "stop order: written before the start, without a reload" 'grep -qx "Before=pacemaker.service" "$D" && [ ! -e "$TMP/systemctl" ]'
+BEFORE="shutdown.target pacemaker.service"; rm "$D"; pgtwin_container_stop_order pg check
+check "stop order: in effect, nothing to do" '[ ! -e "$D" ] && ! grep -q daemon-reload "$TMP/systemctl"'
+BEFORE="shutdown.target"; pgtwin_container_stop_order pg check
+check "stop order: not in effect: written and reloaded" '[ -e "$D" ] && grep -q daemon-reload "$TMP/systemctl"'
 
 echo "passed=$pass failed=$fail"
 [ $fail -eq 0 ]

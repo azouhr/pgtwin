@@ -339,6 +339,10 @@ PGDATA="${OCF_RESKEY_pgdata}"
 # PostgreSQL binaries - use pg_bindir parameter with fallback to /usr/bin
 : ${OCF_RESKEY_pg_bindir:="/usr/bin"}
 PGCTL="${OCF_RESKEY_pg_bindir}/pg_ctl"
+# Pacemaker starts agents without HOME, libpq then finds .pgpass in the home of
+# the PostgreSQL user. Started by hand (crm_resource --force-check, ocf-tester)
+# HOME is /root, where that user cannot read anything.
+unset HOME
 PSQL="${OCF_RESKEY_pg_bindir}/psql"
 PG_REWIND="${OCF_RESKEY_pg_bindir}/pg_rewind"
 PG_CONTROLDATA="${OCF_RESKEY_pg_bindir}/pg_controldata"
@@ -399,7 +403,7 @@ sql_local() {
 # VIP, with the authentication that conn_require_auth demands. The caller
 # decides what happens to stderr.
 sql_remote() {
-    run_as_pguser env ${REMOTE_PGENV} PGCONNECT_TIMEOUT="${4:-${PGCONNECT_TIMEOUT}}" "${PSQL}" -X \
+    run_as_pguser env ${REMOTE_PGENV} PGCONNECT_TIMEOUT="${4:-${PGCONNECT_TIMEOUT}}" "${PSQL}" -X -w \
         -h "$1" -p "${OCF_RESKEY_pgport}" ${2:+-U "$2"} -d postgres -Atc "$3"
 }
 

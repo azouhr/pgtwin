@@ -25,6 +25,11 @@
 # - The host's /run/postgresql is bind-mounted, so the socket is where local
 #   clients on the host (exporters, admins) expect it.
 # - --network host: PostgreSQL listens on the node addresses and the VIP.
+# - --ipc=host: a container has 64 MB of /dev/shm by default, larger parallel
+#   queries fail with "could not resize shared memory segment"; and PostgreSQL
+#   recognizes a server still running on the same PGDATA only within one IPC
+#   namespace. --pids-limit=-1: the default of 2048 processes would limit
+#   max_connections.
 # - The create arguments are hashed into the label pgtwin.spec. A container
 #   with another hash (older pgtwin, changed parameters, new image) is removed
 #   and created again while PostgreSQL is not running in it. The container
@@ -100,6 +105,8 @@ pgtwin_container_create_args() {
     local pgpass="${OCF_RESKEY_pgpassfile}"
     echo "--name"; get_container_name
     echo "--network=host"
+    echo "--ipc=host"
+    echo "--pids-limit=-1"
     echo "--init"
     echo "--entrypoint=tail"
     echo "--no-healthcheck"
@@ -229,11 +236,13 @@ pgtwin_ensure_container_running() {
     fi
 
     if ! pgtwin_container_is_running; then
+        pgtwin_container_stop_order "$name" write
         podman start "$name" >/dev/null || {
             ocf_log err "Cannot start container ${name}" >&2
             return 1
         }
     fi
+    pgtwin_container_stop_order "$name" check
 
     # the image must hold the major version of the data directory
     if [[ "${OCF_RESKEY_pg_major_version}" =~ ^[0-9]+$ ]]; then
@@ -243,6 +252,31 @@ pgtwin_ensure_container_running() {
             return 1
         fi
     fi
+    return 0
+}
+
+# At a shutdown or reboot of the node systemd stops all units at the same time:
+# it killed the container while Pacemaker was only beginning to stop. PostgreSQL
+# died without a clean shutdown and the standby was not promoted. With this
+# drop-in the container's scope is stopped after Pacemaker (the same way as
+# drop_in_dependency of ocf:heartbeat:podman). systemd removes it together with
+# the scope, so it is written before every start.
+pgtwin_container_stop_order() {
+    local cid scope dir="${PGTWIN_SYSTEMD_TRANSIENT:-/run/systemd/transient}"
+    [ -d "$dir" ] || return 0
+    cid=$(podman inspect --format '{{.Id}}' "$1" 2>/dev/null)
+    [ -n "$cid" ] || return 0
+    if [ "$2" = "check" ] && systemctl show -p Before "libpod-${cid}.scope" 2>/dev/null | grep -q 'pacemaker\.service'; then
+        return 0
+    fi
+    for scope in "libpod-${cid}.scope.d" "libpod-conmon-${cid}.scope.d"; do
+        mkdir -p "${dir}/${scope}" && printf '[Unit]\nBefore=pacemaker.service\n' > "${dir}/${scope}/50-pgtwin.conf" || {
+            ocf_log warn "Cannot write ${dir}/${scope}: at a reboot PostgreSQL may be killed before Pacemaker hands over" >&2
+            return 0
+        }
+    done
+    [ "$2" = "check" ] || return 0
+    systemctl daemon-reload || ocf_log warn "systemctl daemon-reload failed: at a reboot PostgreSQL may be killed before Pacemaker hands over" >&2
     return 0
 }
 
