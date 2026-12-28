@@ -2979,8 +2979,7 @@ discover_promoted_node() {
             # silently when the VIP moves away at a demote (no RST), and the
             # old primary's shutdown then waits for its walsender until
             # wal_sender_timeout (dmkif: every switchover took 60 s longer).
-            # The node is the peer whose postmaster has the same start time;
-            # if none matches (e.g. the VIP is on this node) keep the VIP.
+            # The node is the peer whose postmaster has the same start time.
             local me=$(get_cluster_node_name) node node_started
             for node in ${OCF_RESKEY_node_list}; do
                 [ "$node" = "$me" ] && continue
@@ -2992,10 +2991,29 @@ discover_promoted_node() {
                 fi
             done
 
-            promoted_node="${OCF_RESKEY_vip}"
-            ocf_log info "Discovered promoted node via VIP: ${promoted_node}"
-            echo "$promoted_node"
-            return 0
+            # No peer: the VIP is on this node, or it leads to another cluster.
+            # The latter is normal after a cutover of pgtwin-migrate, which
+            # exchanges the addresses of two pairs: a returning node then took
+            # the primary of the other pair for its own and tried to rebuild
+            # itself from there (lab 2026-12-28). Without node_list the system
+            # identifier decides, if there is a data directory to compare.
+            local ours=false
+            if [ -n "${OCF_RESKEY_node_list}" ]; then
+                node_started=$(sql_local "SELECT pg_postmaster_start_time()" 2>/dev/null)
+                [ -n "$node_started" ] && [ "$node_started" = "$vip_started" ] && ours=true
+            else
+                local id_here id_vip
+                id_here=$(controldata 2>/dev/null | sed -n 's/^Database system identifier: *//p')
+                id_vip=$(sql_remote "${OCF_RESKEY_vip}" "${disc_user}" "SELECT system_identifier FROM pg_control_system()" 2 2>/dev/null)
+                { [ -z "$id_here" ] || [ "$id_here" = "$id_vip" ]; } && ours=true
+            fi
+            if [ "$ours" = "true" ]; then
+                promoted_node="${OCF_RESKEY_vip}"
+                ocf_log info "Discovered promoted node via VIP: ${promoted_node}"
+                echo "$promoted_node"
+                return 0
+            fi
+            ocf_log warn "The primary behind the VIP ${OCF_RESKEY_vip} is not a node of this cluster (${OCF_RESKEY_node_list:-other system identifier}): ignored"
         fi
     fi
 

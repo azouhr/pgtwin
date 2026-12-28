@@ -49,7 +49,7 @@ for v in true yes 1 on false no 0 "" x; do OCF_RESKEY_container_mode=$v; contain
 [ "$(controldata_field "Database cluster state")" = "shut down" ] && [ "$(controldata_field "Latest checkpoint's TimeLineID" "$(controldata)")" = 7 ] && ok "controldata_field" || bad "controldata_field"
 ensure_pgpass() { PGPASS_FILE=/h/.pgpass; }; get_application_name() { APPLICATION_NAME=pg_a; }; pgtwin_pguser_chmod() { chmod "$@"; }
 REMOTE_CONNINFO=" require_auth=scram-sha-256"; mkdir "$PGDATA"; write_standby_conf 10.0.0.2 rep
-grep -qxF "primary_conninfo = 'host=10.0.0.2 port=5432 user=rep application_name=pg_a sslmode=prefer passfile=/h/.pgpass require_auth=scram-sha-256'" "$PGDATA/postgresql.auto.conf" && grep -qx "primary_slot_name = 's'" "$PGDATA/postgresql.auto.conf" && [ -e "$PGDATA/standby.signal" ] && [ "$(stat -c %a "$PGDATA/postgresql.auto.conf")" = 600 ] && ok "write_standby_conf" || bad "write_standby_conf"
+grep -qxF "primary_conninfo = 'host=10.0.0.2 port=5432 user=rep dbname=postgres application_name=pg_a sslmode=prefer passfile=/h/.pgpass require_auth=scram-sha-256'" "$PGDATA/postgresql.auto.conf" && grep -qx "primary_slot_name = 's'" "$PGDATA/postgresql.auto.conf" && [ -e "$PGDATA/standby.signal" ] && [ "$(stat -c %a "$PGDATA/postgresql.auto.conf")" = 600 ] && ok "write_standby_conf" || bad "write_standby_conf"
 ensure_pgpass() { return 1; }; standby_conninfo h rep | grep -q passfile && bad "passfile without a file" || ok "standby_conninfo without .pgpass"
 
 # fence_pgtwin: nothing is confirmed that could not be asked

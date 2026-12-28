@@ -1212,7 +1212,7 @@ EOF
         production_cluster="$SOURCE_CLUSTER" \\
         cutover_debug="$CUTOVER_DEBUG" \\
     op start timeout="300s" \\
-    op stop timeout="60s" \\
+    op stop timeout="120s" \\
     op monitor interval="30s" timeout="60s"
 EOF
 

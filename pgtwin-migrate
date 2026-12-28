@@ -2496,7 +2496,7 @@ EOF
 # not answer: what was true before stays true, the protection needs no agent.
 # (A primary that has just failed is still "Promoted" in the CIB.)
 mig_publisher_safe() {
-    local c="$1" pri="$2" sby="$3" slot filter main st want have gate
+    local c="$1" pri="$2" sby="$3" slot filter main st want have gate i
     slot=$(mig_standby_slot "$c"); filter=$(mig_slot_filter "$c")
     # A table that is being copied starts again after a failover: only the
     # slots of the databases count
@@ -2526,11 +2526,18 @@ EOF
     want="${s[3]}"
     # Slots of the same name from the time as primary block the copying and
     # keep WAL; as a standby this node has no use for them
-    have=$(mig_node_sql "$c" "$sby" <<EOF
+    for i in 1 2 3 4 5; do
+        have=$(mig_node_sql "$c" "$sby" <<EOF
 SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE ${filter} AND NOT synced AND NOT active AND pg_is_in_recovery() \g /dev/null
 SELECT count(*) FROM pg_replication_slots WHERE ${main} AND synced AND NOT temporary AND invalidation_reason IS NULL;
 EOF
-    ) || { echo unknown; return; }
+        ) || { echo unknown; return; }
+        [ "$have" -lt "$want" ] 2>/dev/null || break
+        # The standby accepts the copy of a new slot only when the original has
+        # moved past such a record; by itself that takes 15 s and longer
+        mig_node_sql "$c" "$pri" <<< "SELECT pg_log_standby_snapshot();" >/dev/null
+        [ "$i" = 5 ] || sleep 1
+    done
     [ "$have" -ge "$want" ] 2>/dev/null && [ "$want" -gt 0 ] || { echo "${have:-0} of ${want} slots copied to the standby"; return; }
     echo yes
 }
@@ -2991,6 +2998,14 @@ pgtwin_migrate_start() {
 
     mig_sanity_checks || return $OCF_ERR_CONFIGURED
 
+    # Set while the resource is stopped or has failed: removed here, and the
+    # resource then runs without doing anything until it is deleted
+    if ocf_is_true "$OCF_RESKEY_finalize_replication"; then
+        if mig_is_set_up; then get_database_list >/dev/null 2>&1; finalize_all_replication; fi
+        ocf_log info "finalize_replication is set: the mirror is removed. Delete this resource, or set finalize_replication=false to set the mirror up again"
+        return $OCF_SUCCESS
+    fi
+
     local cutover_record
     cutover_record=$(mig_cib_attr migration-cutover) || return $OCF_ERR_GENERIC
     if [ -n "$cutover_record" ]; then
@@ -3275,16 +3290,20 @@ pgtwin_migrate_start() {
     return $OCF_SUCCESS
 }
 
+# Anything there that finalize_replication has to remove?
+mig_is_set_up() {
+    [ -n "$(mig_cib_attr migration-production-ip)$(mig_cib_attr migration-production-cluster)$(mig_cib_attr migration-failover)$(mig_cib_attr migration-mirror-incomplete)" ]
+}
+
 pgtwin_migrate_stop() {
     ocf_log info "Stopping pgtwin-migrate"
     mig_stop_job || return $OCF_ERR_GENERIC
     rm -f "$(mig_running_file)"
 
     # v2.0: Check finalize_replication flag
-    # Pacemaker may call stop with the parameters of an earlier start (seen after
-    # a failed one): the configuration of now has to say so as well
-    if ocf_is_true "$OCF_RESKEY_finalize_replication" && \
-       ocf_is_true "$(mig_primitive_param "$OCF_RESOURCE_INSTANCE" finalize_replication)"; then
+    # Pacemaker calls stop with the parameters of an earlier start: only the
+    # configuration of now counts
+    if ocf_is_true "$(mig_primitive_param "$OCF_RESOURCE_INSTANCE" finalize_replication)" && mig_is_set_up; then
         ocf_log info "finalize_replication=true - performing full cleanup"
 
         # Get database list for cleanup
@@ -3311,6 +3330,8 @@ pgtwin_migrate_monitor() {
     # Started on this node? The marker is in HA_RSCTMP (gone after a reboot).
     # Before 2.2.0 a probe found the resource "running" on every node.
     [ -f "$(mig_running_file)" ] || return $OCF_NOT_RUNNING
+
+    ocf_is_true "$OCF_RESKEY_finalize_replication" && return $OCF_SUCCESS
 
     # A cutover that is running, was interrupted or is requested comes first:
     # the checks below would find a mirror that is being rebuilt
