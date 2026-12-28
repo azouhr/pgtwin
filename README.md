@@ -33,7 +33,7 @@
 pgtwin-migrate enables **zero-downtime PostgreSQL migrations** using logical replication between two parallel clusters. While tested in development, it should be:
 - ✅ Tested thoroughly in non-production environments first
 - ✅ Used with caution in production
-- ⚠️ Experimental (pgtwin-migrate 2.1.3); the package moves to 2.x once pgtwin-migrate is considered stable
+- ⚠️ Experimental (pgtwin-migrate 2.2.0); the package moves to 2.x once pgtwin-migrate is considered stable
 
 ### Use Cases
 

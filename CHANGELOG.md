@@ -1,3 +1,25 @@
+## [Unreleased]
+
+### pgtwin-migrate 2.2.0 (experimental)
+- **An interrupted cutover left the two clusters in a wrong state** (GitHub #12, reproduced in the lab). The state was in
+  a file on one node, the new production was recorded only after the addresses had been swapped, and the PID of the
+  background job was always empty. After a crash or a move of the resource, the same cutover started again and swapped
+  the addresses *back*, while the property named the other cluster; before that, the old production stayed read-only.
+  - The state is now in the CIB (`migration-cutover`) before anything changes. Before the address moves an interrupted
+    cutover is rolled back, afterwards it is completed, by whichever node runs the resource.
+  - Each cluster gets a fixed address (`migration-production-ip`, `migration-other-ip`), in one CIB change, instead of a
+    swap. Start and cutover refuse if the production address is not at the recorded production.
+  - The old production becomes writable only when both addresses answer from the right side (before: at once).
+  - A failed cutover is not repeated until it is requested again (before: every fifth monitor, each time with a write
+    interruption).
+  - An unreadable CIB is an error; it used to count as "the source is production".
+- A requested cutover starts with the next monitor instead of every fifth.
+- A probe no longer reports the resource as running on every node.
+- The replaced cutover code, including the unused v1 parts, is removed (about 1,900 lines).
+- Lab (PG17 and PG18 pair, four writers, 0 acknowledged rows missing in each): job killed before and after the address
+  change, node reset during the address change (completed by another node after 12 s).
+  Unit test: `test/test-migrate-cutover.sh`.
+
 ## [1.8.8] - 2026-12-27
 
 Release notes: `releasenotes/RELEASE_v1.8.8.md`. With contributions by dmkif (PR #22, PR #23, `fix/promote-fenced-survivor`).

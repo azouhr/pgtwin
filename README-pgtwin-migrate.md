@@ -110,16 +110,24 @@ crm_resource --resource migration-forward \
 3. Deletes the old direction (publications, subscriptions, slots, DDL trigger)
 4. Creates the new direction on the slots from step 0 (no data copy, no schema copy), advances the slots to
    the current position and enables the subscriptions; checks that every slot exists
-5. Swaps the `ip=` values of the two VIP resources
-6. Sets the old production read-write again (it is now the subscriber) and updates the CIB state
+5. Gives the production address to the new production and the other address to the old one, and waits until each
+   answers from the right side
+6. Sets the old production read-write again (it is now the subscriber)
+7. Records the new production in the cluster property `migration-production-cluster`
+
+**Interrupted or failed cutover (v2.2.0).** The property `migration-cutover` (`<from>:<to>:<phase>`) holds the state,
+so any node can go on after a crash. Phase `prepare` (steps 0b to 4) is rolled back, phase `switch` (from step 5) is
+completed. A cutover that failed is not repeated (`migration-cutover-failed`): set `production_cluster` back to the
+current production, wait for one monitor, then request it again. If the recorded production and the location of the
+production address disagree, the resource refuses to start and says so.
 
 Any failure before step 5 sets the old production read-write again and leaves the VIP where it was. Clients
 see "cannot execute ... in a read-only transaction" errors and one refused connection during the window, never
 an acknowledgement that is later lost. Lab (three databases, writer through the VIP): about 11 s without an
 acknowledged write, 0 acknowledged commits lost in four cutovers.
 
-The window grows with the number of databases (about 2 s each in step 4). The monitor starts a requested cutover
-only every 5th monitor cycle (about 2.5 minutes at a 30 s interval).
+The window grows with the number of databases (about 2 s each in step 4). A requested cutover starts
+with the next monitor.
 
 ### 4. Failback Option (v2.0)
 
@@ -578,8 +586,7 @@ crm resource restart migration-forward
   a cutover; create application roles on both clusters.
 - **`pg_bindir` is not in pgtwin's metadata**: `crm configure` rejects it; set it with
   `crm_resource --set-parameter` when the second cluster runs another PostgreSQL version.
-- **The cutover window grows with the number of databases** (about 2 s each), and a requested cutover starts
-  with the next 5th monitor cycle.
+- **The cutover window grows with the number of databases** (about 2 s each).
 
 1. **max_logical_replication_workers limit** - PostgreSQL default is 4 workers. For migrations with many databases, increase this setting in `postgresql.custom.conf`.
 
