@@ -116,7 +116,7 @@ sudo -u postgres psql -c "SHOW max_wal_senders;"      # Should be >= 2
 sudo -u postgres psql -c "SHOW wal_sender_timeout;"   # Recommended: 30000
 sudo -u postgres psql -c "SHOW max_standby_streaming_delay;"  # Recommended: 60000
 sudo -u postgres psql -c "SHOW synchronous_commit;"   # For sync: 'on'
-sudo -u postgres psql -c "SHOW synchronous_standby_names;"  # For sync: '*' or node name
+sudo -u postgres psql -c "SHOW synchronous_standby_names;"  # For sync: name of the standby
 ```
 
 ---

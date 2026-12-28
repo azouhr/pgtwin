@@ -4,7 +4,7 @@
 #
 # The cluster reports the node "pg-b"; the standby connects with application_name "pg_b" (get_application_name()
 # maps '-' to '_'). The function has to match the two and return the application_name, otherwise it logs a mismatch
-# warning on every monitor and falls back to '*'.
+# warning on every monitor. '*' is never used: a logical subscriber could then confirm commits.
 HERE=$(cd "$(dirname "$0")" && pwd)
 AGENT="$HERE/../pgtwin"
 
@@ -36,8 +36,21 @@ check() {   # description expected-output expected-warning(0|1)
 EXPECTED="pg-b";            CONNECTED="pg_b";       check "hyphenated node, underscore application_name" "pg_b" 0
 EXPECTED="pg-b.example.org"; CONNECTED="pg_b";      check "FQDN node name" "pg_b" 0
 EXPECTED="psql1";           CONNECTED="psql1";      check "plain node name unchanged" "psql1" 0
-EXPECTED="pg-b";            CONNECTED="other_host"; check "streaming standby with an unrelated name still falls back to '*'" "*" 1
+EXPECTED="pg-b";            CONNECTED="other_host"; check "streaming standby with an unrelated name: that name, not '*'" "other_host" 1
+EXPECTED="pg-b";            CONNECTED="other-host"; check "a name that needs quotes" '"other-host"' 1
+EXPECTED="pg-b";            CONNECTED=$'pg_receivewal\nx\x27; DROP'; check "tools and unsafe names are not listed" "" 1
 EXPECTED="pg-b";            CONNECTED="";           check "no standby connected: async" "" 0
+
+# ---- enable_sync_replication (post-start notification) ----
+for f in enable_sync_replication; do eval "$(sed -n "/^$f() {/,/^}/p" "$AGENT")"; done
+sql_local() { echo "$CURRENT"; }
+pgtwin_peer() { [ -n "$PEER" ] && echo "$PEER"; }
+set_sync_names() { SET="$1"; }
+enable() { SET=unchanged; enable_sync_replication; if [ "$SET" = "$2" ]; then pass=$((pass+1)); echo "PASS: $1"; else fail=$((fail+1)); echo "FAIL: $1 (set '$SET', wanted '$2')"; fi; }
+CURRENT="";                    PEER="pg-b"; enable "standby started: the peer's application_name" "pg_b"
+CURRENT="FIRST 1 (pg_b, pgx)"; PEER="pg-b"; enable "setting of the administrator is kept" unchanged
+CURRENT="";                    PEER="";     enable "peer unknown: left to the monitor, no '*'" unchanged
+if grep -v '^ *#' "$AGENT" | grep -E "sync_names|standby_names" | grep -q "'\*'"; then fail=$((fail+1)); echo "FAIL: '*' for synchronous_standby_names in the agent"; else pass=$((pass+1)); echo "PASS: no '*' for synchronous_standby_names in the agent"; fi
 
 echo "passed=$pass failed=$fail"
 [ $fail -eq 0 ]

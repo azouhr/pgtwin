@@ -24,7 +24,7 @@ Pacemaker sends notify events when cluster resources change state (start, stop, 
 ```
 Standby Starts → post-start notify → pgtwin_notify() → enable_sync_replication()
                                                        ↓
-                                        ALTER SYSTEM SET synchronous_standby_names = '*'
+                                        ALTER SYSTEM SET synchronous_standby_names = '<peer>'
                                                        ↓
                                              Primary accepts sync writes
 
@@ -59,7 +59,7 @@ fi
 1. Standby node (psql2) comes online
 2. Pacemaker starts postgres-clone on psql2
 3. Pacemaker sends post-start notification to primary (psql1)
-4. Primary enables synchronous_standby_names = '*'
+4. Primary sets synchronous_standby_names to the name of the standby
 5. Writes now wait for standby acknowledgment
 ```
 
@@ -168,13 +168,13 @@ pgsql_notify() {
 
 **Location**: pgtwin:2383-2391
 
-Enables synchronous replication by setting `synchronous_standby_names` to '*' (accept any standby).
+Enables synchronous replication by setting `synchronous_standby_names` to the application_name of the peer (up to 1.8.8 briefly `'*'`).
 
 ```bash
 enable_sync_replication() {
     ocf_log info "Enabling synchronous replication (standby connected)"
 
-    runuser -u postgres -- psql -c "ALTER SYSTEM SET synchronous_standby_names = '*'"
+    runuser -u postgres -- psql -c "ALTER SYSTEM SET synchronous_standby_names = '<peer>'"
     runuser -u postgres -- psql -c "SELECT pg_reload_conf()"
 
     ocf_log info "Synchronous replication enabled"

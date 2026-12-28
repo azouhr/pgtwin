@@ -1196,7 +1196,7 @@ sudo ip link set eth0 down
 
    # Check sync replication enabled
    sudo -u postgres psql -c "SHOW synchronous_standby_names;"
-   # Expected: '*' (sync enabled)
+   # Expected: the name of the standby (sync enabled)
 
    # Check standby connected
    sudo -u postgres psql -x -c "SELECT * FROM pg_stat_replication;"
@@ -1356,7 +1356,7 @@ sudo ip link set eth0 down
 
     # On psql2 (primary), check sync re-enabled
     sudo -u postgres psql -c "SHOW synchronous_standby_names;"
-    # Expected: '*' (sync ENABLED automatically via post-start notify)
+    # Expected: the name of the standby (sync ENABLED automatically via post-start notify)
 
     # Check standby connected
     sudo -u postgres psql -x -c "SELECT * FROM pg_stat_replication;"
@@ -1416,7 +1416,7 @@ sudo ip link set eth0 down
 
    # Check sync enabled
    sudo -u postgres psql -c "SHOW synchronous_standby_names;"
-   # Expected: '*'
+   # Expected: the name of the standby
    ```
 
 2. **Simulate Ring 0 failure on psql1 (standby)**:
@@ -1473,7 +1473,7 @@ sudo ip link set eth0 down
 
    # Check sync re-enabled
    sudo -u postgres psql -c "SHOW synchronous_standby_names;"
-   # Expected: '*'
+   # Expected: the name of the standby
 
    # Check replication
    sudo -u postgres psql -x -c "SELECT * FROM pg_stat_replication;"
@@ -2098,7 +2098,7 @@ t+17s   pgtwin on psql2 handles post-start
         │   └─> OCF_RESKEY_CRM_meta_notify_unpromoted_resource
         │   └─> Result: YES (psql1 unpromoted active)
         └─> Action: enable_sync_replication()
-        │   └─> ALTER SYSTEM SET synchronous_standby_names = '*'
+        │   └─> ALTER SYSTEM SET synchronous_standby_names = '<standby>'
         │   └─> SELECT pg_reload_conf()
         └─> Log: "Synchronous replication enabled"
 

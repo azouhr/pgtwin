@@ -1843,7 +1843,9 @@ stale_primary_check() {
 
 # Get safe synchronous_standby_names based on cluster topology and actual connections
 # Returns comma-separated list of nodes that are both Unpromoted in cluster AND connected to PostgreSQL
-# Falls back to '*' if no standbys meet both criteria (prevents write blocking)
+# Standbys that stream under an unexpected name are listed by that name; '' if
+# there are none (prevents write blocking). Never '*': that would also accept the
+# confirmation of a logical subscriber, pg_receivewal or pg_basebackup.
 get_safe_synchronous_standby_names() {
     # BUG FIX v1.6.18: Use dual-source validation (cluster state + PostgreSQL connections)
     # Prevents race conditions where cluster reports Unpromoted but PostgreSQL not connected yet
@@ -1880,7 +1882,7 @@ get_safe_synchronous_standby_names() {
     if [ -n "${PGLOCAL_AT:-}" ]; then
         connected_standbys="$PGLOCAL_STREAMING"
     else
-        connected_standbys=$(sql_local "SELECT application_name FROM pg_stat_replication WHERE state = 'streaming'")
+        connected_standbys=$(sql_local "SELECT application_name FROM pg_stat_replication WHERE state = 'streaming' AND ${STANDBYS_ONLY}")
     fi
 
     if [ -z "$connected_standbys" ]; then
@@ -1933,9 +1935,18 @@ get_safe_synchronous_standby_names() {
         ocf_log warn "Expected node names from cluster: $expected_standbys"
         ocf_log warn "application_names connected to PostgreSQL: $connected_standbys"
         ocf_log warn "Standbys ARE streaming but application_name does not match node name"
-        ocf_log warn "Using synchronous_standby_names='*' to keep sync replication active"
+        local name
+        while IFS= read -r name; do
+            case "$name" in
+                pg_basebackup|pg_receivewal) continue ;;
+                ""|*[!A-Za-z0-9_.-]*) continue ;;
+                [0-9]*|*[.-]*) name="\"${name}\"" ;;
+            esac
+            safe_standbys="${safe_standbys:+${safe_standbys}, }${name}"
+        done <<< "$connected_standbys"
+        ocf_log warn "Using synchronous_standby_names='${safe_standbys}' (the names they stream with) to keep sync replication active"
         ocf_log warn "Fix: ensure primary_conninfo sets application_name=<nodename> on the standby"
-        echo "*"
+        echo "$safe_standbys"
         return 0
     fi
 
@@ -2133,6 +2144,11 @@ cluster_xml() {
     fi
 }
 
+# Condition for pg_stat_replication: standbys only. Subscribers of logical
+# replication (pgtwin-migrate, other tools) are listed there as well; taken for
+# standbys, they kept commits waiting for a standby that was gone.
+STANDBYS_ONLY="pid NOT IN (SELECT active_pid FROM pg_replication_slots WHERE slot_type = 'logical' AND active_pid IS NOT NULL)"
+
 # Everything the monitor asks its own PostgreSQL, in one query. Fills PGLOCAL_*
 # (main shell only); returns 1 and leaves them unset if the query failed.
 pgtwin_read_local() {
@@ -2144,9 +2160,9 @@ pgtwin_read_local() {
         ${PRIMARY_TIMELINE_SQL},
         current_setting('synchronous_standby_names'),
         CASE WHEN NOT pg_is_in_recovery() THEN (SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) / 1024 / 1024 FROM pg_replication_slots WHERE slot_name = '${slot}') END,
-        (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND sync_state IN ('sync', 'quorum')),
-        (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'),
-        (SELECT string_agg(translate(application_name, E'\\n\\x1e\\x1f', '???'), E'\\x1e') FROM pg_stat_replication WHERE state = 'streaming'),
+        (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND sync_state IN ('sync', 'quorum') AND ${STANDBYS_ONLY}),
+        (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND ${STANDBYS_ONLY}),
+        (SELECT string_agg(translate(application_name, E'\\n\\x1e\\x1f', '???'), E'\\x1e') FROM pg_stat_replication WHERE state = 'streaming' AND ${STANDBYS_ONLY}),
         current_setting('archive_mode'),
         (SELECT failed_count FROM pg_stat_archiver),
         (SELECT last_failed_time FROM pg_stat_archiver),
@@ -2609,10 +2625,7 @@ check_postgresql_config() {
         # Synchronous mode - should have standby configured
         if [ -z "$sync_standby_names" ] || [ "$sync_standby_names" = "" ]; then
             ocf_log warn "CONFIGURATION WARNING: synchronous_standby_names is EMPTY with rep_mode='sync'"
-            ocf_log warn "RECOMMENDED: Set synchronous_standby_names to match application_name or use '*'"
-            ocf_log warn "SUGGESTION: synchronous_standby_names = '*' (matches any standby)"
-            ocf_log warn "OR: synchronous_standby_names = '${expected_app_name}' (specific standby)"
-            ocf_log warn "FIX: Add to postgresql.conf or postgresql.auto.conf"
+            ocf_log warn "pgtwin sets it to the application_name of the standby as soon as that streams"
             warnings=$((warnings + 1))
         else
             ocf_log info "✓ synchronous_standby_names='${sync_standby_names}' (configured)"
@@ -2624,7 +2637,7 @@ check_postgresql_config() {
                     ocf_log warn "CONFIGURATION NOTE: synchronous_standby_names='${sync_standby_names}'"
                     ocf_log warn "Expected application_name='${expected_app_name}' not found in list"
                     ocf_log warn "Standby may not be synchronous if application_name doesn't match"
-                    ocf_log warn "SUGGESTION: Use '*' to match any standby, or add '${expected_app_name}' to the list"
+                    ocf_log warn "SUGGESTION: Add '${expected_app_name}' to the list"
                     warnings=$((warnings + 1))
                 fi
             fi
@@ -3224,7 +3237,7 @@ set_promotion_eligibility() {
                 local sync_filter="AND sync_state IN ('sync', 'quorum')"
                 [ "${OCF_RESKEY_rep_mode}" = "sync" ] || sync_filter=""
                 if [ -z "${PGLOCAL_AT:-}" ]; then
-                    synced=$(sql_local "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' ${sync_filter}")
+                    synced=$(sql_local "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND ${STANDBYS_ONLY} ${sync_filter}")
                 elif [ -n "$sync_filter" ]; then
                     synced="$PGLOCAL_N_SYNC"
                 else
@@ -4618,7 +4631,23 @@ pgsql_stop() {
 
     ocf_log info "Stopping PostgreSQL"
 
-    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -m fast stop" >/dev/null 2>&1
+    # A fast stop first ends the replication connections and then writes all
+    # changed pages. A primary waits for its synchronous standby all that time
+    # (10 to 30 s with a slow disk), and clients for the next primary. Written
+    # beforehand, while everything still works, little is left for the stop.
+    sql_local "SET statement_timeout = '20s'; CHECKPOINT" >/dev/null 2>&1
+
+    # The shutdown waits until logical subscribers have confirmed everything. One
+    # that cannot answer (it is connected to a VIP that has moved away already)
+    # made it wait for wal_sender_timeout: such connections are ended after 3 s.
+    # Nothing is lost, their slot keeps the position.
+    local logical
+    logical=$(sql_local "SELECT string_agg(active_pid::text, ' ') FROM pg_replication_slots WHERE slot_type = 'logical' AND active_pid IS NOT NULL" 2>/dev/null)
+    if [[ "$logical" =~ ^[0-9]+(\ [0-9]+)*$ ]]; then
+        run_as_pguser sh -c "(sleep 3; kill -TERM ${logical}) & k=\$!; ${PGCTL} -D ${PGDATA} -m fast stop; rc=\$?; kill \$k; exit \$rc" >/dev/null 2>&1
+    else
+        run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -m fast stop" >/dev/null 2>&1
+    fi
     rc=$?
 
     # Wait for stop
@@ -6364,9 +6393,22 @@ disable_sync_replication() {
 }
 
 enable_sync_replication() {
-    ocf_log info "Enabling synchronous replication (standby connected)"
+    # The name of the peer, never '*' (see get_safe_synchronous_standby_names).
+    # FIRST/ANY set by the administrator stays, as everywhere else (1.6.18).
+    local peer current
+    current=$(sql_local "SHOW synchronous_standby_names")
+    if echo "$current" | grep -qE '^FIRST |^ANY '; then
+        ocf_log info "synchronous_standby_names='${current}' is set by the administrator, unchanged"
+        return 0
+    fi
+    peer=$(pgtwin_peer) || peer=""
+    if [ -z "$peer" ]; then
+        ocf_log info "The peer's name is not known: the next monitor enables synchronous replication when the standby streams"
+        return 0
+    fi
+    ocf_log info "Enabling synchronous replication (standby ${peer} started)"
 
-    set_sync_names '*'
+    set_sync_names "$(node_app_name "$peer")"
 
     ocf_log info "Synchronous replication enabled"
 }
@@ -6426,7 +6468,7 @@ pgsql_notify() {
                     ocf_log info "Post-stop notification: no peer instance stopped (${stopped:-none}), synchronous replication unchanged"
                 else
                     sql_local "SELECT pg_terminate_backend(pid) FROM pg_stat_replication WHERE application_name IN (${peer_app})" >/dev/null
-                    remaining=$(sql_local "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND application_name NOT IN (${peer_app})")
+                    remaining=$(sql_local "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND ${STANDBYS_ONLY} AND application_name NOT IN (${peer_app})")
                     if [ "$remaining" = "0" ]; then
                         ocf_log info "Post-stop notification: standby on ${stopped} stopped (confirmed by the cluster), its walsender ended"
                         disable_sync_replication
