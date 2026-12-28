@@ -105,6 +105,14 @@ pgtwin_container_up() { echo up >> "$TMP/up"; RUNNING=true; }
 pgtwin_container_exec_as_pguser true
 check "exec: stopped container started once, command ran" '[ "$(wc -l < "$TMP/up")" = 1 ] && [ -s "$TMP/nsenter" ]'
 
+# ---- container_mounts ----
+mkdir "$TMP/archive"; OCF_RESKEY_container_mounts="$TMP/archive $TMP/bin17:ro"
+args=$(pgtwin_container_create_args)
+check "container_mounts: same path, :ro read-only" 'grep -qx -- "--mount=type=bind,source=$TMP/archive,destination=$TMP/archive" <<<"$args" && grep -qx -- "--mount=type=bind,source=$TMP/bin17,destination=$TMP/bin17,readonly" <<<"$args"'
+for m in "$TMP/none" "relative" "$TMP/archive,readonly" "/*"; do OCF_RESKEY_container_mounts="$m"
+check "container_mounts: refused: $m" '! pgtwin_container_mounts >/dev/null'; done
+OCF_RESKEY_container_mounts=""
+
 # ---- stopped after Pacemaker at a shutdown of the node ----
 mkdir "$TMP/transient"; PGTWIN_SYSTEMD_TRANSIENT="$TMP/transient"; D="$TMP/transient/libpod-abc.scope.d/50-pgtwin.conf"
 systemctl() { echo "systemctl $*" >> "$TMP/systemctl"; [ "$1" = show ] && echo "Before=$BEFORE"; return 0; }

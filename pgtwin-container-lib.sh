@@ -100,6 +100,22 @@ pgtwin_container_ids() {
     return 0
 }
 
+# Mount arguments of container_mounts, one per line; 1 if an entry is not valid
+pgtwin_container_mounts() {
+    local -a entries
+    local m opt
+    read -r -a entries <<< "${OCF_RESKEY_container_mounts:-}"
+    for m in "${entries[@]}"; do
+        opt=""
+        [[ "$m" != *:ro ]] || { opt=",readonly"; m="${m%:ro}"; }
+        if ! [[ "$m" =~ ^/[A-Za-z0-9_./@+-]+$ ]] || [ ! -e "$m" ]; then
+            ocf_log err "container_mounts: '${m}' is not an absolute path that exists on this node" >&2
+            return 1
+        fi
+        echo "--mount=type=bind,source=${m},destination=${m}${opt}"
+    done
+}
+
 # Arguments of "podman create" (one per line, without the image)
 pgtwin_container_create_args() {
     local pgpass="${OCF_RESKEY_pgpassfile}"
@@ -125,6 +141,7 @@ pgtwin_container_create_args() {
             *) echo "--mount=type=bind,source=${pgpass},destination=${pgpass},readonly" ;;
         esac
     fi
+    pgtwin_container_mounts
     echo "--mount=type=bind,source=/run/postgresql,destination=/run/postgresql"
     echo "--env=PGDATA=${PGDATA}"
     echo "--env=HOME=${PGTWIN_HOME}"
@@ -194,6 +211,7 @@ pgtwin_ensure_container_running() {
     pgtwin_container_ids || return 1
     [ -n "$PGTWIN_CONTAINER_IMAGE" ] || get_postgres_container_image || return 1
     pgtwin_check_pgdata_ownership "$PGTWIN_UID" "$PGTWIN_GID" || return 1
+    pgtwin_container_mounts >/dev/null || return 1
 
     # socket directory on the host (tmpfs, gone after a reboot when no
     # PostgreSQL package created it)

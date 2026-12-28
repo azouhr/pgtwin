@@ -619,12 +619,21 @@ sudo podman pull registry.opensuse.org/opensuse/postgres:17   # default when con
 
 ```bash
 sudo podman build -t localhost/postgres:18-contrib - <<'EOF'
+FROM registry.opensuse.org/opensuse/tumbleweed AS pkg
+RUN zypper -n install cpio && zypper -n install --download-only --no-recommends postgresql18-contrib
+RUN mkdir /x && cd /x && rpm2cpio /var/cache/zypp/packages/*/*/postgresql18-contrib-18*.rpm | cpio -idm
 FROM registry.opensuse.org/opensuse/postgres:18
-USER root
-RUN zypper -n install --no-recommends postgresql18-contrib && zypper clean -a
+COPY --from=pkg /x/usr/lib/postgresql18 /usr/lib/postgresql18
+COPY --from=pkg /x/usr/share/postgresql18 /usr/share/postgresql18
 EOF
 # container_image="localhost/postgres:18-contrib"
 ```
+
+The Perl and Python variants (`hstore_plperl`, ...) and `xml2` need further libraries that are not in this image.
+
+**Paths outside of `/var/lib/pgsql`** are not visible in the container. PostgreSQL runs `archive_command` there and
+opens tablespaces and certificates there: list them in `container_mounts`, for example
+`container_mounts="/srv/archive /etc/ssl/pg:ro"`. Each path must exist on both nodes.
 
 **Switching an existing database** from bare metal: compare first. Every extension in use must be in the image, and the
 two collation versions must be equal (otherwise indexes on text have to be rebuilt, see `REFRESH COLLATION VERSION`):
@@ -686,6 +695,7 @@ clone in section 2.8, not on the primitive.
 | `container_mode` | - | **"true"** | Enables container mode |
 | `pg_major_version` | - | **Required**, e.g. "17" | Major version of the data directory and the image |
 | `container_name` | - | Optional | Container name (default "postgres-ha") |
+| `container_mounts` | - | Optional | Further host paths PostgreSQL needs: WAL archive, tablespaces, certificates (`:ro` for read-only) |
 | `container_image` | - | Optional | Image (default `registry.opensuse.org/opensuse/postgres:<pg_major_version>`) |
 
 **Example: Bare-Metal Configuration**

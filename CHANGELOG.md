@@ -7,7 +7,13 @@
 - **Larger parallel queries failed** with "could not resize shared memory segment": the container had 64 MB of shared
   memory. It now uses that of the host, as on bare metal. PostgreSQL also recognizes again that a server from outside
   the container still runs on the same data directory.
+- **`container_mounts`** (new parameter): host paths outside of the parent directory of PGDATA that PostgreSQL needs, such
+  as a WAL archive, tablespaces or certificates. They could not be used in container mode before.
 - No limit of 2048 processes in the container any more.
+- Documentation: extensions (the openSUSE image has none of the contrib package), switching an existing database, minor
+  updates.
+- Lab: HA test suite 12 of 12 in container mode; without PostgreSQL packages on the hosts; migration from PG17 on bare
+  metal to PG18 in containers (4.6 s without writes); as fast as bare metal.
 - Existing containers get the new settings with the next stop and start of PostgreSQL.
 
 ### Fixed

@@ -306,6 +306,7 @@ OCF_RESKEY_container_mode_default="false"
 OCF_RESKEY_pg_major_version_default=""
 OCF_RESKEY_container_name_default="postgres-ha"
 OCF_RESKEY_container_image_default=""
+OCF_RESKEY_container_mounts_default=""
 
 : ${OCF_RESKEY_pgdata=${OCF_RESKEY_pgdata_default}}
 : ${OCF_RESKEY_pghost=${OCF_RESKEY_pghost_default}}
@@ -334,6 +335,7 @@ OCF_RESKEY_container_image_default=""
 : ${OCF_RESKEY_pg_major_version=${OCF_RESKEY_pg_major_version_default}}
 : ${OCF_RESKEY_container_name=${OCF_RESKEY_container_name_default}}
 : ${OCF_RESKEY_container_image=${OCF_RESKEY_container_image_default}}
+: ${OCF_RESKEY_container_mounts=${OCF_RESKEY_container_mounts_default}}
 
 PGDATA="${OCF_RESKEY_pgdata}"
 # PostgreSQL binaries - use pg_bindir parameter with fallback to /usr/bin
@@ -808,6 +810,18 @@ Default: "" (registry.opensuse.org/opensuse/postgres:&lt;pg_major_version&gt;)
 </longdesc>
 <shortdesc lang="en">Container image</shortdesc>
 <content type="string" default="${OCF_RESKEY_container_image_default}" />
+</parameter>
+
+<parameter name="container_mounts" unique="0">
+<longdesc lang="en">
+Further directories or files of the host that PostgreSQL needs in the container
+(container_mode=true), separated by spaces, each at the same path: a WAL archive
+that archive_command writes to, tablespaces, certificates. ":ro" at the end makes
+one read-only. The parent directory of PGDATA is always there. Example:
+"/srv/archive /srv/tablespaces /etc/ssl/pg:ro"
+</longdesc>
+<shortdesc lang="en">Further host paths in the container</shortdesc>
+<content type="string" default="${OCF_RESKEY_container_mounts_default}" />
 </parameter>
 
 <parameter name="max_promotion_lag_bytes" unique="0">
@@ -6585,6 +6599,9 @@ pgsql_validate() {
                 return $OCF_ERR_CONFIGURED
             fi
         fi
+
+        # this node only: the path may exist on the other one
+        pgtwin_container_mounts >/dev/null || return $OCF_ERR_INSTALLED
 
         # Validate container_name is not empty
         if [ -z "${OCF_RESKEY_container_name}" ]; then
