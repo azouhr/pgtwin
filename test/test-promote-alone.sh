@@ -21,17 +21,27 @@ streamed_flag() { echo "${HA_RSCTMP}/pgtwin-${OCF_RESOURCE_INSTANCE%%:*}.streame
 alone_override_attr() { echo "pgtwin-promote-alone-${OCF_RESOURCE_INSTANCE%%:*}"; }
 get_cluster_node_name() { echo pg-a; }
 cluster_run_id() { echo "$FAKE_RUN"; }
+resolve_cluster_node_to_hostname() { echo "$1"; }
+query_data_state() { [ -z "$FAKE_SILENT" ] && echo "5 0/3000000"; }
 pgtwin_peer_member() { [ -n "$FAKE_PEER" ] && echo "$FAKE_PEER"; }
-node_unsynced_since() { echo "$FAKE_UNSYNCED"; }
+node_unsynced_since() { if [ "$1" = pg-a ]; then echo "$FAKE_UNSYNCED"; else echo "$FAKE_PEER_UNSYNCED"; fi; }
 crm_attribute() { echo "$FAKE_OVERRIDE"; }
 ocf_log() { :; }
 
 fail=0
 check() { if [ "$2" = "$3" ]; then echo "PASS: $1"; else echo "FAIL: $1 (expected '$2', got '$3')"; fail=$((fail + 1)); fi; }
-reset() { rm -rf "$HA_RSCTMP" "$(alone_ok_file)"; FAKE_PEER=; FAKE_UNSYNCED=; FAKE_OVERRIDE=; FAKE_RUN=100-5000; OCF_RESKEY_rep_mode=sync; }
+reset() { rm -rf "$HA_RSCTMP" "$(alone_ok_file)"; FAKE_PEER=; FAKE_UNSYNCED=; FAKE_PEER_UNSYNCED=; FAKE_SILENT=; FAKE_OVERRIDE=; FAKE_RUN=100-5000; OCF_RESKEY_rep_mode=sync; }
 
 reset; promotion_alone_blocked; check "alone, standby at boot -> blocked" 0 $?
 reset; FAKE_PEER=pg-b; promotion_alone_blocked; check "peer is a member -> data-state comparison decides" 1 $?
+reset; FAKE_PEER=pg-b; FAKE_SILENT=1; promotion_alone_blocked; check "peer is a member but gives no data state -> blocked" 0 $?
+FAKE_SILENT=; promotion_alone_blocked; check "the peer answers now -> data-state comparison decides" 1 $?
+reset; FAKE_PEER=pg-b; FAKE_SILENT=1; date +%s > "$(alone_ok_file)"; promotion_alone_blocked; check "silent member peer, demoted as primary/async -> eligible" 1 $?
+reset; FAKE_PEER=pg-b; FAKE_SILENT=1; FAKE_OVERRIDE=true; promotion_alone_blocked; check "silent member peer, operator override -> eligible" 1 $?
+reset; FAKE_PEER=pg-b; note_streamed_as_member; FAKE_SILENT=1; promotion_alone_blocked; check "silent member peer, streamed in this run -> eligible" 1 $?
+reset; FAKE_PEER=pg-b; FAKE_SILENT=1; FAKE_PEER_UNSYNCED=1794470000; promotion_alone_blocked; check "silent member peer, recorded as not in sync -> eligible" 1 $?
+FAKE_UNSYNCED=1794470000; promotion_alone_blocked; check "silent member peer, both recorded -> blocked" 0 $?
+reset; FAKE_PEER_UNSYNCED=1794470000; promotion_alone_blocked; check "recorded peer is no member (this CIB may be old) -> blocked" 0 $?
 reset; OCF_RESKEY_rep_mode=async; promotion_alone_blocked; check "rep_mode=async -> rule not applied" 1 $?
 reset; date +%s > "$(alone_ok_file)"; promotion_alone_blocked; check "demoted as primary/async -> eligible alone" 1 $?
 reset; FAKE_OVERRIDE=true; promotion_alone_blocked; check "operator override -> eligible" 1 $?

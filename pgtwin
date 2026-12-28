@@ -1449,18 +1449,29 @@ note_streamed_as_member() {
 # True (0) if this node is alone and must not be promoted. Logs the reason (at
 # most every 5 minutes) when $1 = log.
 promotion_alone_blocked() {
-    local me ov mark
+    local me ov mark peer why="peer not a cluster member"
     [ "${OCF_RESKEY_rep_mode}" = "sync" ] || return 1
-    [ -n "$(pgtwin_peer_member)" ] && return 1
     streamed_this_run && return 1
     [ -f "$(alone_ok_file)" ] && return 1
+    # The peer being a cluster member is not enough: its PostgreSQL starts only
+    # after the transition that would promote this node, so the comparison in the
+    # promote action cannot get an answer and times out. Blocked until the peer
+    # gives its data state, unless the CIB (shared with the peer by now) records
+    # the peer as behind this node: e.g. the primary crashed while the peer was
+    # in standby, whose PostgreSQL will not start at all.
     me=$(get_cluster_node_name)
+    peer=$(pgtwin_peer_member)
+    if [ -n "$peer" ]; then
+        [ -n "$(node_unsynced_since "$peer")" ] && [ -z "$(node_unsynced_since "$me")" ] && return 1
+        query_data_state "$(resolve_cluster_node_to_hostname "$peer")" >/dev/null 2>&1 && return 1
+        why="peer ${peer} is a cluster member but gives no data state yet"
+    fi
     ov=$(crm_attribute -N "$me" -n "$(alone_override_attr)" -l reboot -G -q 2>/dev/null)
     case "$ov" in true|yes|1) return 1 ;; esac
     if [ "$1" = "log" ]; then
         mark="$(dirname "${PGDATA}")/.pgtwin_alone_logged"
         if [ -z "$(find "$mark" -mmin -5 2>/dev/null)" ]; then
-            ocf_log warn "This node is alone (peer not a cluster member) and was not primary/async when it went down: not a promotion candidate, the peer may have newer data. It becomes one when the peer joins (data-state comparison) or by the operator: crm_attribute -N ${me} -n $(alone_override_attr) -l reboot -v true"
+            ocf_log warn "This node is alone (${why}) and was not primary/async when it went down: not a promotion candidate, the peer may have newer data. It becomes one when the peer answers (data-state comparison) or by the operator: crm_attribute -N ${me} -n $(alone_override_attr) -l reboot -v true"
             pgtwin_write "$mark" < /dev/null
         fi
     fi
