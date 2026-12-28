@@ -50,5 +50,13 @@ check "primary -> checkpoint timeline" 105 "$(local_effective_timeline)"
 FAKE_STATE="shut down in recovery" FAKE_TLI=105 FAKE_CKPT=0/F40C0C70 FAKE_MINREC=0/0 FAKE_MINTLI=0
 check "position equal to the switch point -> follows 106" 106 "$(local_effective_timeline)"
 
+# lab 2026-12-28: this node was promoted to 733 while the peer kept 732 and became 734; both history files
+# are here, 734 does not descend from 733
+rm -f "$PGDATA"/pg_wal/*.history
+printf '732\t2/1051F828\tno recovery target specified\n' > "$PGDATA/pg_wal/000002DD.history"
+printf '731\t2/104E9268\tno recovery target specified\n\n732\t2/10523688\tno recovery target specified\n' > "$PGDATA/pg_wal/000002DE.history"
+FAKE_STATE="shut down in recovery" FAKE_TLI=733 FAKE_CKPT=2/1051F968 FAKE_MINREC=2/1051F9E0 FAKE_MINTLI=733
+check "sibling timeline -> stays on its own (733)" 733 "$(local_effective_timeline)"
+
 [ $fail -eq 0 ] && echo "ALL PASSED" || echo "$fail FAILED"
 exit $fail

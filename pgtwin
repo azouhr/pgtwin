@@ -4000,6 +4000,12 @@ local_effective_timeline() {
                 case "$hex" in [0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;; *) continue ;; esac
                 n=$((16#$hex))
                 [ "$n" -gt "$tli" ] || continue
+                # A history file lists every ancestor: without this node's timeline
+                # in it, timeline n does not descend from it
+                if ! awk -v t="$tli" '$1 == t { f = 1 } END { exit !f }' "$h" 2>/dev/null; then
+                    ocf_log warn "Timeline ${n} does not descend from this node's timeline ${tli}: diverged, not following timeline ${n}"
+                    continue
+                fi
                 if [ -n "$pos" ]; then
                     sw=$(lsn_to_int "$(awk -v t="$cp_tli" '$1 == t { print $2; exit }' "$h" 2>/dev/null)")
                     if [ -n "$sw" ] && [ "$pos" -gt "$sw" ]; then
