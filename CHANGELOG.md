@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### pgtwin-migrate 2.3.0 (experimental)
+Stop a mirror of an older version (`finalize_replication=true`) and set it up again; it cannot be taken over.
+- **The target got only part of the schema**: indexes other than primary keys, views, functions, triggers, types,
+  extensions, further schemas, owners, rights and sequence values were missing, and with a further schema the start failed.
+  The whole database is now copied with `pg_dump`, into a database that is new or empty.
+- **A schema change stopped the mirror**, unnoticed, or went into the wrong database. It is now carried over through the
+  mirror itself, in order with the data and only if committed. What cannot be repeated reliably is refused with an error for the client
+  (list in the README); during a cutover all schema changes are.
+- **The start refuses what would fail later**: tables without a primary key (`UPDATE` and `DELETE` would fail on
+  production), missing roles, unlogged tables and large objects (`accept_unmirrored`).
+- **Sequences are carried over in the cutover** (before: duplicate keys on the new production). Materialized views are
+  filled on the new side.
+- **A cutover starts when at most `lag_threshold` KB are left**, tables not copied yet included. A table that is still
+  being copied, or new tables all the time, no longer prevent it.
+- A mirror that stands still is reported: error in the log, node attribute `pgtwin-mirror-stopped`.
+- Shorter cutover: databases in parallel, fewer connections. Lab: 3.5 to 7.5 s without an acknowledged write.
+- The parameter `cutover_ready`, without effect since 2.0, is removed; `pgtwin-migrate-setup` writes `production_cluster`.
+- `finalize_replication` also removes the read-only exemption of the migration user.
+- Lab (PG17 and PG18, four writers, schema changes during the copy, the mirror and the cutover, both directions; job
+  killed in steps 4, 5 and 6; node reset in step 5): no acknowledged row missing, schema and data identical.
+  Tests: `test/test-migrate-ddl.sh` (needs a local PostgreSQL), `test/test-migrate-cutover.sh`.
+
 ### pgtwin-migrate 2.2.0 (experimental)
 - **An interrupted cutover left the two clusters in a wrong state** (GitHub #12, reproduced in the lab). The state was in
   a file on one node, the new production was recorded only after the addresses had been swapped, and the PID of the

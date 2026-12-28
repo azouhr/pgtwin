@@ -2,7 +2,7 @@
 
 **A Pacemaker OCF agent that orchestrates PostgreSQL cluster migrations via logical replication (major version upgrades, vendor migrations, hosting provider changes, etc.)**
 
-> **WARNING**: pgtwin-migrate v2.1.0 is EXPERIMENTAL. Test thoroughly before production use. The package moves to
+> **WARNING**: pgtwin-migrate v2.3.0 is EXPERIMENTAL. Test thoroughly before production use. The package moves to
 > 2.x once pgtwin-migrate is considered stable.
 
 ## Overview
@@ -113,11 +113,12 @@ crm_resource --resource migration-forward \
   --parameter-value postgres-clone-18
 ```
 
-**What the agent does (v2.1.0):**
+**What the agent does (v2.3.0):**
 
 0. Waits until the new production cluster is stable and no more than `lag_threshold` KB are left to synchronize (up to
    `stability_timeout`; a table that is still being copied counts with its size), fills the materialized views, creates
-   the replication slots of the new direction and stops schema changes
+   the replication slots of the new direction, stops schema changes and lets the last new tables finish, while writes
+   go on
 1. Sets the old production read-only, waits until new sessions really are, and ends the open client sessions over TCP;
    their open transactions roll back, so no commit is acknowledged after this point. The migration user is exempted
    (`ALTER ROLE ... SET default_transaction_read_only = off`)
@@ -138,7 +139,7 @@ production address disagree, the resource refuses to start and says so.
 Any failure before step 5 sets the old production read-write again and leaves the VIP where it was. Clients
 see "cannot execute ... in a read-only transaction" errors and one refused connection during the window, never
 an acknowledgement that is later lost. Lab (two databases, four writers through the VIP): 3.5 to 7.5 s without an
-acknowledged write, no acknowledged row lost. The databases are handled in parallel.
+acknowledged write, no acknowledged row lost. When the node that runs the cutover fails, fencing is added (19 s). The databases are handled in parallel.
 
 ### 4. Failback Option (v2.0)
 
@@ -301,7 +302,7 @@ ssh root@<target-primary> "sudo -u postgres psql -x -c \
 
 # Test DDL replication
 ssh root@<target-primary> "sudo -u postgres psql -c \
-  'CREATE TABLE migration_test (id INT);'"
+  'CREATE TABLE migration_test (id INT PRIMARY KEY);'"
 
 ssh root@<source-primary> "sudo -u postgres psql -c \
   '\\d migration_test'"  # Should exist (reverse replication)
@@ -327,6 +328,7 @@ ssh root@<source-primary> "sudo -u postgres psql -c \
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
+| `accept_unmirrored` | `false` | Start although unlogged tables or large objects are not mirrored |
 | `databases` | (auto-discover) | Comma-separated list of databases. If not set, discovers from production cluster. |
 | `migration_dbuser` | `pgmigrate` | Migration user for logical replication. Authenticates via `.pgpass` - there is no `migration_dbpassword` parameter. |
 | `pgport` | `5432` | PostgreSQL port |
@@ -346,6 +348,9 @@ ssh root@<source-primary> "sudo -u postgres psql -c \
 
 ## Version History
 
+- **v2.3.0** (unreleased) - whole schema copied, sequences, schema changes carried over through the mirror, checks before
+  the start, shorter cutover
+- **v2.2.0** (unreleased) - cutover state in the CIB, interrupted cutovers are completed or rolled back
 - **v2.1.0** (2026-11-16, pgtwin 1.8.4) - **EXPERIMENTAL**, review requested
   - Cutover: no acknowledged commit lost (read-only that works, sync check on the publisher's slots, no copy
     for a direction created by a cutover, slots checked before the VIP swap); write window about 11 s
@@ -578,15 +583,15 @@ crm resource restart postgres-clone-18
 ssh root@<source-primary> "sudo -u postgres psql -x -c \
   'SELECT * FROM pg_stat_subscription;'"
 
-# Check DDL triggers on target
-ssh root@<target-primary> "sudo -u postgres psql -c \
-  'SELECT evtname, evtenabled FROM pg_event_trigger;'"
+# Schema changes: mode (queue: normal, copy: initial copy, block: refused) and the last ones carried over
+ssh root@<production-primary> "sudo -u postgres psql -d <database> -c \
+  'SELECT mode FROM pgtwin_migrate.state' -c 'SELECT at, tag, role, statement FROM pgtwin_migrate.ddl_queue ORDER BY at DESC LIMIT 5'"
 
-# Restart to trigger reconciliation
-crm resource restart migration-forward
+# The mirror stands still (crm_mon -A shows pgtwin-mirror-stopped): the reason
+ssh root@<other-primary> "grep -A3 ERROR /var/lib/pgsql/data/log/postgresql-*.log | tail"
 ```
 
-## Known Limitations (v2.1)
+## Known Limitations (v2.3)
 
 - **Failover of the publishing pair loses the mirror.** Logical slots exist only on the primary; after a failover
   the new primary has none. pgtwin-migrate reports "Mirror incomplete" instead of recreating the slot (which
@@ -607,7 +612,7 @@ crm resource restart migration-forward
 
 1. Complete any in-progress migrations
 2. Stop and delete old migration resource
-3. Deploy pgtwin-migrate v2.1
+3. Deploy pgtwin-migrate v2.3
 4. Use pgtwin-migrate-setup to generate new configuration
 5. Test with non-production data first
 
@@ -626,4 +631,4 @@ For issues and questions:
 
 ---
 
-**pgtwin-migrate v2.1.0 (EXPERIMENTAL) - Pacemaker OCF agent for PostgreSQL cluster migrations via logical replication**
+**pgtwin-migrate v2.3.0 (EXPERIMENTAL) - Pacemaker OCF agent for PostgreSQL cluster migrations via logical replication**

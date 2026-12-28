@@ -930,6 +930,11 @@ finalize_all_replication() {
         mig_ddl_remove "$OCF_RESKEY_source_cluster" "$db"
         mig_ddl_remove "$OCF_RESKEY_target_cluster" "$db"
     done
+    # Exemption from the read-only setting, see mig_stop_writes
+    for db in "$OCF_RESKEY_source_cluster" "$OCF_RESKEY_target_cluster"; do
+        mig_sql_script "$db" postgres <<< "ALTER ROLE \"${OCF_RESKEY_migration_dbuser}\" RESET default_transaction_read_only;" >/dev/null || \
+            ocf_log warn "Cannot reset default_transaction_read_only of ${OCF_RESKEY_migration_dbuser} on ${db}"
+    done
 
     # Clear CIB state
     ocf_log info "Clearing CIB migration state attributes"

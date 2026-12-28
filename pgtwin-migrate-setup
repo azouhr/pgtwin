@@ -1209,7 +1209,7 @@ EOF
     # Add advanced settings
     cat >> "$file" <<EOF
         source_node_role="$SOURCE_NODE_ROLE" \\
-        cutover_ready="false" \\
+        production_cluster="$SOURCE_CLUSTER" \\
         cutover_debug="$CUTOVER_DEBUG" \\
     op start timeout="300s" \\
     op stop timeout="60s" \\
@@ -1223,8 +1223,8 @@ EOF
     echo "  2. Verify cluster is ready: crm status"
     echo "  3. Apply configuration: crm configure load update $file"
     echo "  4. Start migration: crm resource start $RESOURCE_NAME"
-    echo "  5. When ready to fail over the migration:"
-    echo "     crm resource update $RESOURCE_NAME cutover_ready=true"
+    echo "  5. When ready for the cutover:"
+    echo "     crm_resource -r $RESOURCE_NAME -p production_cluster -v $TARGET_CLUSTER"
 }
 
 #######################################################################
