@@ -828,7 +828,8 @@ validate_cluster_stability() {
 
         # Check 3: Replication lag within threshold (get lag to this cluster)
         if [ "$all_checks_pass" = "true" ]; then
-            # Get lag from current production to target
+            # The monitor pauses while this waits: subscribe new tables here
+            mig_mirror_check "$(mig_other_cluster "$target_cluster")"
             local lag=$(mig_mirror_left "$(mig_other_cluster "$target_cluster")")
             if [ -z "$lag" ]; then
                 # Unknown is not "in sync" (before: the failing query passed)
