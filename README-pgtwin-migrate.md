@@ -23,7 +23,7 @@ pgtwin-migrate enables **PostgreSQL migrations with a short cutover window** by 
 - ✅ **Bidirectional failover** - Switch production between clusters using `production_cluster` parameter (v2.0)
 - ✅ **Dynamic database discovery** - Databases discovered at runtime, no explicit list needed (v2.0)
 - ✅ **New database auto-setup** - New databases detected and replicated automatically (v2.0)
-- ✅ **Automatic DDL replication** - Schema changes replicated automatically
+- ✅ **Schema changes during the migration** - carried over through the mirror, in order with the data
 - ✅ **Direction-aware** - Correctly handles both forward and reverse directions (v2.0)
 - ✅ **Self-healing** - Automatically reconciles missing components
 
@@ -74,19 +74,34 @@ pgtwin-migrate enables **PostgreSQL migrations with a short cutover window** by 
 
 When you start the migration resource:
 - Discovers all databases from the production cluster (no explicit list needed)
-- Creates publications on source cluster for each database
-- Creates subscriptions on target cluster with `copy_data=true`
-- Creates DDL triggers for schema replication
-- Initial data sync via logical replication
-- Continuous forward replication (source → target)
+- Checks every database first and refuses with a list of what cannot be migrated: tables without a primary key
+  (`UPDATE` and `DELETE` on them would fail on production), roles missing on the target, unlogged tables and large
+  objects (not mirrored; copy them by hand and set `accept_unmirrored=true`)
+- Copies the whole schema with `pg_dump`: all objects with owners and rights, the database with its settings. The
+  database must not exist on the target, or be empty
+- Creates publication and subscription for each database and copies the data
 
 ### 2. Monitoring Phase (Continuous)
 
-While the migration runs:
-- Every 10th monitor cycle, checks for new databases
-- New databases detected automatically and replication set up
-- DDL changes replicated automatically
-- Replication lag monitored
+- Logs how much is left to synchronize ("Mirror ... KB left to synchronize")
+- A mirror that stands still is shown as node attribute `pgtwin-mirror-stopped` (`crm_mon -A`); the reason is in the
+  PostgreSQL log of the subscriber
+- New databases get a mirror (checked every 10th monitor)
+
+**Schema changes** work as usual on the production cluster and are carried over in order with the data. Refused, with
+an error for the client, is what cannot be repeated reliably:
+
+| Refused | Instead |
+|---|---|
+| several statements in one string, changes inside functions or `DO` blocks | one statement each |
+| `CREATE TABLE AS`, `SELECT INTO` | `CREATE TABLE`, then `INSERT ... SELECT` |
+| new column with `DEFAULT now()`, `gen_random_uuid()`, a sequence or identity | add it without default, `SET DEFAULT`, then `UPDATE` |
+| dropping or renaming in a table during an initial copy | when the copy is finished |
+| everything during the setup and during a cutover | before or after |
+
+`CREATE ROLE` is not seen by the mirror: create the role on both clusters before you use it in `GRANT` or as an owner.
+Tools that create partitions in functions (pg_partman) have to be paused, or create them in advance. To change
+something on one side only: `SET pgtwin_migrate.allow_ddl = on` in that session.
 
 ### 3. Cutover Phase (Automated)
 
@@ -100,16 +115,15 @@ crm_resource --resource migration-forward \
 
 **What the agent does (v2.1.0):**
 
-0. Waits until the new production cluster is stable and the mirror has caught up (up to `stability_timeout`),
-   and creates the replication slots of the new direction on it in advance
-1. Sets the old production read-only (verified) and ends open client sessions over TCP; their open
-   transactions roll back, so no commit is acknowledged after this point. The migration user is exempted
+0. Waits until the new production cluster is stable and no more than `lag_threshold` KB are left to synchronize (up to
+   `stability_timeout`; a table that is still being copied counts with its size), fills the materialized views, creates
+   the replication slots of the new direction and stops schema changes
+1. Sets the old production read-only, waits until new sessions really are, and ends the open client sessions over TCP;
+   their open transactions roll back, so no commit is acknowledged after this point. The migration user is exempted
    (`ALTER ROLE ... SET default_transaction_read_only = off`)
-2. Waits until every slot of the old direction has confirmed the WAL position taken after step 1; aborts if a
-   slot is missing or the publisher does not answer
-3. Deletes the old direction (publications, subscriptions, slots, DDL trigger)
-4. Creates the new direction on the slots from step 0 (no data copy, no schema copy), advances the slots to
-   the current position and enables the subscriptions; checks that every slot exists
+2. Waits until everything up to that point has arrived; what is left can only get smaller now
+3. Sets the sequences
+4. Turns the mirror around, all databases in parallel, without copying data
 5. Gives the production address to the new production and the other address to the old one, and waits until each
    answers from the right side
 6. Sets the old production read-write again (it is now the subscriber)
@@ -123,11 +137,8 @@ production address disagree, the resource refuses to start and says so.
 
 Any failure before step 5 sets the old production read-write again and leaves the VIP where it was. Clients
 see "cannot execute ... in a read-only transaction" errors and one refused connection during the window, never
-an acknowledgement that is later lost. Lab (three databases, writer through the VIP): about 11 s without an
-acknowledged write, 0 acknowledged commits lost in four cutovers.
-
-The window grows with the number of databases (about 2 s each in step 4). A requested cutover starts
-with the next monitor.
+an acknowledgement that is later lost. Lab (two databases, four writers through the VIP): 3.5 to 7.5 s without an
+acknowledged write, no acknowledged row lost. The databases are handled in parallel.
 
 ### 4. Failback Option (v2.0)
 
@@ -582,17 +593,15 @@ crm resource restart migration-forward
   would hide a gap). Resync: stop the resource, empty the replicated tables (or drop the database) on the
   non-production side, start again. Failover slots (PostgreSQL 17+) are planned. The `postgres` database
   should be emptied, not dropped.
-- **Sequences and roles are not replicated** (logical replication). Set sequences above the source value before
-  a cutover; create application roles on both clusters.
+- **Roles are not copied.** The start names the missing ones. Create them on the target, for example from
+  `pg_dumpall --roles-only` on the source (only those roles: the others, such as `replicator`, exist with their own
+  passwords).
+- **`pg_dump` must be at least as new as the server it reads.** A database that is created after the cutover is dumped
+  from the new version, so the resource should then run on a node of that cluster.
 - **`pg_bindir` is not in pgtwin's metadata**: `crm configure` rejects it; set it with
   `crm_resource --set-parameter` when the second cluster runs another PostgreSQL version.
-- **The cutover window grows with the number of databases** (about 2 s each).
 
 1. **max_logical_replication_workers limit** - PostgreSQL default is 4 workers. For migrations with many databases, increase this setting in `postgresql.custom.conf`.
-
-2. **Initial sync for new databases** - When a new database is created, `copy_data=true` handles initial sync, but the database must exist on both clusters (subscriber creates it automatically).
-
-3. **Schema changes during migration** - DDL triggers handle most schema changes, but complex migrations may need manual coordination.
 
 ## Migration from v1.x
 

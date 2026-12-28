@@ -66,7 +66,7 @@ OCF_RESKEY_replication_slot_name_default="pgtwin_migrate_forward_slot"
 OCF_RESKEY_reverse_publication_name_default="pgtwin_migrate_reverse_pub"
 OCF_RESKEY_reverse_subscription_name_default="pgtwin_migrate_reverse_sub"
 OCF_RESKEY_reverse_replication_slot_name_default="pgtwin_migrate_reverse_slot"
-OCF_RESKEY_lag_threshold_default="1024"  # 1KB
+OCF_RESKEY_lag_threshold_default="1024"  # KB
 OCF_RESKEY_pgport_default="5432"
 OCF_RESKEY_migration_dbuser_default="pgmigrate"  # Database superuser for migration replication
 OCF_RESKEY_pgdatabase_default="postgres"  # PostgreSQL database name (legacy, use databases instead)
@@ -236,18 +236,10 @@ This is the VIP that applications connect to (e.g., "postgres-vip").
 During cutover, this VIP will be AUTOMATICALLY migrated from the
 source cluster to the target cluster.
 
-AUTOMATIC VIP MIGRATION (v2.0+):
-When cutover_ready=true, the agent will:
-1. Prepare reverse replication (steps 1-7)
-2. Verify target cluster can accept writes (step 8)
-3. Automatically migrate this VIP to target cluster (step 9)
-4. Signal CUTOVER_COMPLETE when done (step 10)
-
-The VIP cutover happens via IP address swap with target_vip_resource:
-- Source cluster VIP keeps its colocation but gets target's IP address
-- Target cluster VIP keeps its colocation but gets source's IP address
-- Applications continue using same production IP, now served by target cluster
-- No constraint changes needed
+A cutover (change of production_cluster) exchanges the addresses of this
+resource and target_vip_resource in one change of the configuration. The
+resources, their colocations and constraints stay as they are; applications
+keep using the same address, which is then served by the other cluster.
 
 Example: "postgres-vip"
 
@@ -337,11 +329,12 @@ Used for both forward and reverse replication.
 
 <parameter name="lag_threshold" required="0" unique="0">
 <longdesc lang="en">
-Replication lag threshold in bytes before allowing cutover.
-Migration will not proceed to QUIESCE phase until lag is below this threshold.
-Default: 1024 bytes (1KB)
+A requested cutover starts when no more than this is left to synchronize, in KB:
+tables that are not copied yet plus WAL that is not confirmed. Under load it
+never becomes zero; the rest is transferred while the writes are stopped, so
+this value also limits the length of the interruption.
 </longdesc>
-<shortdesc lang="en">Lag threshold (bytes)</shortdesc>
+<shortdesc lang="en">Rest at which a cutover may start (KB)</shortdesc>
 <content type="integer" default="${OCF_RESKEY_lag_threshold_default}" />
 </parameter>
 
@@ -362,7 +355,7 @@ This is a DATABASE USER (not a Unix user) that must have SUPERUSER privileges.
 
 Required for:
 - Creating publications and subscriptions (logical replication)
-- Creating DDL triggers for schema replication
+- Installing the event triggers that carry over schema changes
 - Overriding read-only mode during cutover preparation
 
 Note: All commands run as Unix user 'postgres', but authenticate to PostgreSQL
@@ -497,52 +490,6 @@ Default: Promoted
 <content type="string" default="${OCF_RESKEY_source_node_role_default}" />
 </parameter>
 
-<parameter name="cutover_ready" required="0" unique="0">
-<longdesc lang="en">
-Signal to begin cutover preparation.
-
-Values:
-- "false" (default): Forward replication only
-- "true": Trigger cutover preparation (promote operation)
-
-When admin sets this to "true", pgtwin-migrate will FULLY AUTOMATICALLY
-execute the complete cutover sequence:
-
-1a. Quiesce source cluster (PG17 read-only mode)
-1b. Quiesce target cluster (PG18 read-only mode)
-2. Wait for forward replication lag = 0
-3. Set up reverse replication (PG18 → PG17) using superuser override
-4. Set up DDL trigger (PG18 → PG17) using superuser override
-5. Verify reverse replication working
-6. Unquiesce target cluster (PG18 read-write mode)
-7. Test target cluster accepts writes (safety check)
-8. AUTOMATICALLY migrate production VIP to target cluster
-9. Signal "CUTOVER_COMPLETE" state
-
-FULLY AUTOMATED: The admin ONLY needs to set cutover_ready=true.
-Everything else happens automatically, including VIP migration.
-
-TIMING: Set this parameter to "true" when you are ready for cutover.
-pgtwin-migrate will execute as soon as conditions are met:
-- Forward replication is healthy and active
-- Both clusters are reachable
-- Monitor cycle detects cutover_ready=true
-
-DURATION: Complete cutover typically takes 2-5 minutes depending on
-database size and replication lag.
-
-IMPORTANT: During cutover (2-5 minutes), BOTH clusters will be
-read-only to prevent data loss. Applications will be briefly unable
-to write. After cutover completes, applications automatically connect
-to the new cluster via the migrated VIP.
-
-The migration_dbuser (pgmigrate) must have SUPERUSER privileges to
-override read-only mode during setup operations.
-</longdesc>
-<shortdesc lang="en">Trigger cutover preparation</shortdesc>
-<content type="boolean" default="${OCF_RESKEY_cutover_ready_default}" />
-</parameter>
-
 <parameter name="cutover_debug" required="0" unique="0">
 <longdesc lang="en">
 Enable verbose debug logging for async cutover process.
@@ -600,7 +547,7 @@ Example:
 - Cutover: production_cluster="postgres-clone-18" (target is production, reverse replication)
 - Failback: production_cluster="postgres-clone" (source is production again, forward replication)
 
-NOTE: This parameter replaces the deprecated cutover_ready boolean.
+NOTE: This parameter replaces cutover_ready, which is removed.
 </longdesc>
 <shortdesc lang="en">Which cluster is production</shortdesc>
 <content type="string" default="${OCF_RESKEY_production_cluster_default}" />
@@ -626,7 +573,7 @@ Values:
   - Resource can be restarted without losing replication state
 
 - "true": Delete all replication infrastructure on stop
-  - Drop all publications, subscriptions, replication slots, and DDL triggers
+  - Drop all publications, subscriptions, replication slots and the schema pgtwin_migrate
   - Use this when migration is complete and you want to finalize
   - Cannot be undone - all replication state will be removed
 
@@ -1753,7 +1700,7 @@ setup_subscription() {
 # ---------------------------------------------------------------------------
 
 # SQL from stdin in database $2 on the primary of cluster $1, stops at the first
-# error. Not subject to the agent's own DDL trigger.
+# error. Exempt from the agent's own event triggers.
 mig_sql_script() {
     PGPASSFILE="$(mig_passfile "$1")" PGCONNECT_TIMEOUT=5 PGOPTIONS="-c pgtwin_migrate.allow_ddl=on -c client_min_messages=warning" \
         psql -X -h "$(mig_replication_vip "$1")" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$2" -qAt -v ON_ERROR_STOP=1 -f - 2>&1
@@ -2032,24 +1979,36 @@ mig_refresh_matviews() {
 }
 
 # State of the mirror of database $3 from cluster $1 to $2. Prints
-# "<slot active: t|f> <KB of WAL not confirmed> <tables not ready> <KB not copied yet> <tables not subscribed or gone>"
+# "<slot active: t|f> <KB of WAL not confirmed> <tables not ready> <KB not copied yet> <tables not subscribed yet>"
+# KB not copied yet: size on the publisher, including tables not subscribed yet
 mig_mirror_state() {
-    local pub="$1" sub="$2" db="$3" dir p s names q size=0
+    local pub="$1" sub="$2" db="$3" dir s known copied notready p
+    local -a q
     if [ "$(mig_side "$pub")" = "source" ]; then dir=forward; else dir=reverse; fi
-    p=$(mig_sql "$pub" "$db" "SELECT s.active, (pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) / 1024)::bigint, (SELECT count(*) FROM pg_publication_tables WHERE pubname = 'pgtwin_migrate_${dir}_pub_${db}') FROM pg_replication_slots s WHERE slot_name = 'pgtwin_migrate_${dir}_slot_${db}'" 2>/dev/null)
-    [[ "$p" =~ ^[tf]\|-?[0-9]+\|[0-9]+$ ]] || return 1
-    s=$(mig_sql "$sub" "$db" "SELECT count(*) FILTER (WHERE srsubstate <> 'r'), count(*) FROM pg_subscription_rel JOIN pg_subscription u ON u.oid = srsubid WHERE subname = 'pgtwin_migrate_${dir}_sub_${db}'" 2>/dev/null)
-    [[ "$s" =~ ^[0-9]+\|[0-9]+$ ]] || return 1
-    if [ "${s%|*}" != "0" ]; then
-        # Initial copy not finished (i: not begun, d: copying): size on the publisher
-        names=$(mig_sql "$sub" "$db" "SELECT string_agg(quote_literal(format('%I.%I', nspname, relname)), ',') FROM pg_subscription_rel JOIN pg_subscription u ON u.oid = srsubid JOIN pg_class c ON c.oid = srrelid JOIN pg_namespace n ON n.oid = relnamespace WHERE srsubstate IN ('i', 'd') AND subname = 'pgtwin_migrate_${dir}_sub_${db}'" 2>/dev/null) || return 1
-        if [ -n "$names" ]; then
-            size=$(mig_sql "$pub" "$db" "SELECT coalesce(sum(pg_table_size(to_regclass(x))) / 1024, 0)::bigint FROM unnest(ARRAY[${names}]) x" 2>/dev/null)
-            [[ "$size" =~ ^[0-9]+$ ]] || return 1
-        fi
-    fi
+    # The subscriber first: a table created in between is then not subscribed
+    # yet, never overlooked. States i: not begun, d: copying, f, s: catching up
+    s=$(mig_sql "$sub" "$db" "SELECT 'n' || count(*) FILTER (WHERE srsubstate <> 'r') || E'\n' || coalesce(string_agg(quote_literal(format('%I.%I', nspname, relname)), ','), 'NULL') || E'\n' || coalesce(string_agg(quote_literal(format('%I.%I', nspname, relname)), ',') FILTER (WHERE srsubstate NOT IN ('i', 'd')), 'NULL') FROM pg_subscription_rel JOIN pg_subscription u ON u.oid = srsubid JOIN pg_class c ON c.oid = srrelid JOIN pg_namespace n ON n.oid = relnamespace WHERE subname = 'pgtwin_migrate_${dir}_sub_${db}'" 2>/dev/null) || return 1
+    { read -r notready; read -r known; read -r copied; } <<< "$s"
+    [[ "$notready" =~ ^n[0-9]+$ ]] && [ -n "$copied" ] || return 1
+    p=$(mig_sql_script "$pub" "$db" <<EOF
+SELECT s.active, (pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) / 1024)::bigint, t.*
+  FROM pg_replication_slots s, (
+    SELECT coalesce(sum(pg_table_size(to_regclass(name))) FILTER (WHERE name <> ALL (ARRAY[${copied}]::text[])) / 1024, 0)::bigint,
+           count(*) FILTER (WHERE name <> ALL (ARRAY[${known}]::text[]))
+      FROM (SELECT format('%I.%I', schemaname, tablename) AS name FROM pg_publication_tables WHERE pubname = 'pgtwin_migrate_${dir}_pub_${db}') l) t
+ WHERE slot_name = 'pgtwin_migrate_${dir}_slot_${db}';
+EOF
+    ) || return 1
+    [[ "$p" =~ ^[tf]\|-?[0-9]+\|[0-9]+\|[0-9]+$ ]] || return 1
     IFS='|' read -r -a q <<< "$p"
-    echo "${q[0]} ${q[1]} ${s%|*} ${size} $(( q[2] - ${s#*|} ))"
+    echo "${q[0]} ${q[1]} ${notready#n} ${q[2]} ${q[3]}"
+}
+
+# Subscribe the tables that are new since the last time
+mig_refresh_subscription() {
+    local dir out
+    if [ "$(mig_side "$1")" = "source" ]; then dir=forward; else dir=reverse; fi
+    out=$(mig_sql "$2" "$3" "ALTER SUBSCRIPTION pgtwin_migrate_${dir}_sub_${3} REFRESH PUBLICATION" 2>&1) || { echo "$out"; return 1; }
 }
 
 # Part of every monitor: the mirror from cluster $1 runs, new tables are
@@ -2057,21 +2016,21 @@ mig_mirror_state() {
 # mirror that stands still is shown as node attribute pgtwin-mirror-stopped
 # (crm_mon -A); a restart of this resource would not help.
 mig_mirror_check() {
-    local pub="$1" sub dir d st s mode now stopped="" left=0 count_file="${HA_RSCTMP}/pgtwin_migrate_${OCF_RESOURCE_INSTANCE}.stopped" n err out
+    local pub="$1" sub d st s mode now stopped="" left=0 count_file="${HA_RSCTMP}/pgtwin_migrate_${OCF_RESOURCE_INSTANCE}.stopped" n err out
     sub=$(mig_other_cluster "$pub")
-    if [ "$(mig_side "$pub")" = "source" ]; then dir=forward; else dir=reverse; fi
     for d in $DB_LIST; do
         if ! st=$(mig_mirror_state "$pub" "$sub" "$d"); then stopped="${stopped:+$stopped,}$d"; continue; fi
         read -r -a s <<< "$st"
+        mode=queue; [ "${s[2]}" = "0" ] && [ "${s[4]}" = "0" ] || mode=copy
+        now=$(mig_sql "$pub" "$d" "SELECT mode FROM pgtwin_migrate.state WHERE id = 1" 2>/dev/null) || now="$mode"
+        [ "$now" = "$mode" ] || mig_ddl_mode "$pub" "$d" "$mode" || continue
+        # New or dropped tables; the copy begins only after the mode is set
         if [ "${s[4]}" != "0" ]; then
-            out=$(mig_sql "$sub" "$d" "ALTER SUBSCRIPTION pgtwin_migrate_${dir}_sub_${d} REFRESH PUBLICATION" 2>&1) || ocf_log info "[${d}] New tables not subscribed yet: ${out}"
+            out=$(mig_refresh_subscription "$pub" "$sub" "$d") || ocf_log info "[${d}] New tables not subscribed yet: ${out}"
         fi
         [ "${s[0]}" = "t" ] || stopped="${stopped:+$stopped,}$d"
         left=$((left + s[1] + s[3]))
         [ "${s[2]}" = "0" ] || ocf_log info "[${d}] Initial copy: ${s[2]} table(s) not ready, $((s[3] / 1024)) MB not copied yet"
-        mode=queue; [ "${s[2]}" = "0" ] || mode=copy
-        now=$(mig_sql "$pub" "$d" "SELECT mode FROM pgtwin_migrate.state WHERE id = 1" 2>/dev/null) || now="$mode"
-        [ "$now" = "$mode" ] || mig_ddl_mode "$pub" "$d" "$mode"
     done
     ocf_log info "Mirror ${pub} to ${sub}: ${left} KB left to synchronize"
     n=0
@@ -2093,7 +2052,7 @@ mig_mirror_left() {
     for d in $DB_LIST; do
         st=$(mig_mirror_state "$1" "$(mig_other_cluster "$1")" "$d") || return 1
         read -r -a s <<< "$st"
-        [ "${s[0]}" = "t" ] && [ "${s[4]}" = "0" ] || return 1
+        [ "${s[0]}" = "t" ] || return 1
         left=$((left + s[1] + s[3]))
     done
     echo "$left"
@@ -2528,6 +2487,25 @@ mig_copy_sequences() {
     [ -z "$values" ] || mig_sql_script "$2" "$3" <<< "BEGIN; ${values} COMMIT;"
 }
 
+# Schema changes are blocked: subscribe the last new tables and give all tables
+# time to get complete while the writes go on. Under load that may never happen
+# for a busy one; the rest is then transferred after the writes have stopped.
+mig_finish_tables() {
+    local st out="" end=$((SECONDS + ${OCF_RESKEY_stability_timeout:-300})); local -a s=()
+    while [ $SECONDS -lt $end ]; do
+        if st=$(mig_mirror_state "$1" "$2" "$3"); then
+            read -r -a s <<< "$st"
+            [ "${s[2]}" = "0" ] && [ "${s[4]}" = "0" ] && return 0
+            # Fails until the mirror has carried over the CREATE TABLE
+            [ "${s[4]}" = "0" ] || out=$(mig_refresh_subscription "$1" "$2" "$3")
+        fi
+        sleep 0.5
+    done
+    [ "${s[4]:-1}" = "0" ] && return 0
+    echo "${s[4]:-?} new table(s) could not be subscribed: ${out}"
+    return 1
+}
+
 # Phase "prepare": everything up to the point where the address can move
 mig_cutover_prepare() {
     local from="$1" to="$2" old_direction="$3" new_direction="$4" target_lsn state end ready=false t0
@@ -2535,6 +2513,7 @@ mig_cutover_prepare() {
     mig_log "Step 0b: ${new_direction} slots on ${to}, no more schema changes on ${from}"
     mig_each_database mig_create_slot "$to" "$new_direction" || return 1
     mig_each_database mig_block_ddl "$from" || return 1
+    mig_each_database mig_finish_tables "$from" "$to" || return 1
     # Once complete they stay so: new tables need a schema change
     mig_each_database mig_tables_ready "$from" "$to" && ready=true
     MIG_REASON=""
@@ -2645,7 +2624,7 @@ mig_job_pid() {
     local pid
     pid=$(cat "$(mig_job_file)" 2>/dev/null)
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q "internal-cutover-v2" || return 1
+    { tr '\0' ' ' < "/proc/${pid}/cmdline"; } 2>/dev/null | grep -q "internal-cutover-v2" || return 1
     echo "$pid"
 }
 
