@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # pgtwin-migrate - OCF Resource Agent for PostgreSQL Migration/Upgrade
-# Version: 2.2.0
+# Version: 2.3.0
 # Release Date: 2026-01-19
 # Status: EXPERIMENTAL - Not for production use without thorough testing
 #
@@ -79,6 +79,7 @@ OCF_RESKEY_source_node_role_default="Promoted"  # Promoted or Unpromoted (Postgr
 OCF_RESKEY_production_cluster_default=""  # Which cluster is production (empty=source_cluster). Change this to trigger cutover.
 OCF_RESKEY_finalize_replication_default="false"  # When true, stop action cleans up all replication infrastructure
 OCF_RESKEY_cutover_debug_default="false"  # Enable bash tracing (set -x) in async cutover for debugging
+OCF_RESKEY_accept_unmirrored_default="false"  # Start although unlogged tables or large objects are not mirrored
 OCF_RESKEY_stability_timeout_default="300"  # Max seconds to wait for cluster stability before cutover
 
 : ${OCF_RESKEY_source_cluster=${OCF_RESKEY_source_cluster_default}}
@@ -108,6 +109,7 @@ OCF_RESKEY_stability_timeout_default="300"  # Max seconds to wait for cluster st
 : ${OCF_RESKEY_production_cluster=${OCF_RESKEY_production_cluster_default}}
 : ${OCF_RESKEY_finalize_replication=${OCF_RESKEY_finalize_replication_default}}
 : ${OCF_RESKEY_cutover_debug=${OCF_RESKEY_cutover_debug_default}}
+: ${OCF_RESKEY_accept_unmirrored=${OCF_RESKEY_accept_unmirrored_default}}
 : ${OCF_RESKEY_stability_timeout=${OCF_RESKEY_stability_timeout_default}}
 
 # Set default production_cluster to source_cluster if not specified
@@ -148,7 +150,7 @@ pgtwin_migrate_meta_data() {
     cat <<END
 <?xml version="1.0"?>
 <!DOCTYPE resource-agent SYSTEM "ra-api-1.dtd">
-<resource-agent name="pgtwin-migrate" version="2.2.0">
+<resource-agent name="pgtwin-migrate" version="2.3.0">
 <version>1.0</version>
 
 <longdesc lang="en">
@@ -604,6 +606,16 @@ NOTE: This parameter replaces the deprecated cutover_ready boolean.
 <content type="string" default="${OCF_RESKEY_production_cluster_default}" />
 </parameter>
 
+<parameter name="accept_unmirrored" required="0" unique="0">
+<longdesc lang="en">
+Logical replication does not carry over unlogged tables and large objects. By
+default the migration refuses to start if a database has any. Set this to true
+once you have arranged to copy them by hand.
+</longdesc>
+<shortdesc lang="en">Start in spite of data that is not mirrored</shortdesc>
+<content type="boolean" default="${OCF_RESKEY_accept_unmirrored_default}" />
+</parameter>
+
 <parameter name="finalize_replication" required="0" unique="0">
 <longdesc lang="en">
 v2.0 PARAMETER: Clean up all replication infrastructure on stop.
@@ -817,13 +829,13 @@ validate_cluster_stability() {
         # Check 3: Replication lag within threshold (get lag to this cluster)
         if [ "$all_checks_pass" = "true" ]; then
             # Get lag from current production to target
-            local lag=$(get_replication_lag_to_cluster "$target_cluster")
+            local lag=$(mig_mirror_left "$(mig_other_cluster "$target_cluster")")
             if [ -z "$lag" ]; then
                 # Unknown is not "in sync" (before: the failing query passed)
-                ocf_log info "Waiting: replication lag to $target_cluster cannot be determined (publisher not reachable or a slot missing) (${elapsed}s/${max_wait}s)"
+                ocf_log info "Waiting: replication lag to $target_cluster cannot be determined (publisher not reachable, a slot missing or the mirror stands still) (${elapsed}s/${max_wait}s)"
                 all_checks_pass=false
             elif [ "$lag" -gt "$OCF_RESKEY_lag_threshold" ]; then
-                ocf_log info "Waiting: Replication lag ${lag}KB > threshold ${OCF_RESKEY_lag_threshold}KB (${elapsed}s/${max_wait}s)"
+                ocf_log info "Waiting: ${lag} KB left to synchronize, lag_threshold is ${OCF_RESKEY_lag_threshold} KB (${elapsed}s/${max_wait}s)"
                 all_checks_pass=false
             fi
         fi
@@ -876,27 +888,6 @@ direction_slot_state() {
         "SELECT count(*) || ' ' || COALESCE(max(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 0)::bigint || ' ' || count(*) FILTER (WHERE confirmed_flush_lsn IS NULL OR confirmed_flush_lsn < ${tgt}) FROM pg_replication_slots WHERE slot_name IN (${names})" 2>/dev/null) || return 1
     [[ "$out" =~ ^[0-9]+\ -?[0-9]+\ [0-9]+$ ]] || return 1
     echo "$n $out"
-}
-
-get_replication_lag_to_cluster() {
-    # Get replication lag to the specified cluster
-    # Usage: get_replication_lag_to_cluster "cluster_resource_name"
-    # Returns: lag in KB, or empty if it cannot be determined (publisher not
-    # reachable, or a slot missing: the mirror is incomplete)
-
-    local target_cluster="$1" direction state
-
-    # Lag to the target cluster = forward, to the source cluster = reverse
-    if [ "$target_cluster" = "$OCF_RESKEY_target_cluster" ]; then
-        direction="forward"
-    else
-        direction="reverse"
-    fi
-
-    state=$(direction_slot_state "$direction") || return 0
-    set -- $state
-    [ "$1" = "$2" ] || return 0
-    echo $(( $3 / 1024 ))
 }
 
 delete_replication_direction() {
@@ -966,77 +957,6 @@ delete_replication_direction() {
     return 0
 }
 
-create_replication_direction() {
-    # Create all replication infrastructure for a given direction
-    # Usage: create_replication_direction "forward"|"reverse" [copy_data]
-    #   copy_data: "false" when the subscriber already has the data (cutover),
-    #   empty for the default of setup_database_replication
-    # Returns: 0 on success, 1 on failure
-
-    local direction="$1"
-    local copy_data="${2:-}"
-
-    ocf_log info "Creating $direction replication infrastructure for $DB_COUNT database(s)"
-
-    # Determine clusters and hosts based on direction
-    local pub_cluster sub_cluster pub_node sub_node
-    if [ "$direction" = "forward" ]; then
-        pub_cluster="source"
-        sub_cluster="target"
-        # Get nodes
-        pub_node=$(discover_cluster_node "$OCF_RESKEY_source_cluster" "Promoted")
-        sub_node=$(discover_cluster_node "$OCF_RESKEY_target_cluster" "Promoted")
-    else
-        pub_cluster="target"
-        sub_cluster="source"
-        # Get nodes
-        pub_node=$(discover_cluster_node "$OCF_RESKEY_target_cluster" "Promoted")
-        sub_node=$(discover_cluster_node "$OCF_RESKEY_source_cluster" "Promoted")
-    fi
-
-    if [ -z "$pub_node" ] || [ -z "$sub_node" ]; then
-        ocf_log err "Cannot create $direction replication: missing nodes (pub=$pub_node, sub=$sub_node)"
-        return 1
-    fi
-
-    # Get database list
-    get_database_list >/dev/null 2>&1
-
-    local failed=false
-    for db in $DB_LIST; do
-        # Use existing setup function
-        # copy_data=false: the subscriber has the data, so it has the tables
-        # too; the schema copy (pg_dump/pg_restore, about 7 s per database)
-        # only failed on "already exists" there
-        local skip_schema="false"
-        [ "$copy_data" = "false" ] && skip_schema="true"
-        if ! setup_database_replication "$db" "$direction" "$pub_node" "$sub_node" "$skip_schema" "false" "false" "$copy_data"; then
-            ocf_log err "Failed to setup $direction replication for database: $db"
-            failed=true
-            break
-        fi
-
-        # Setup DDL trigger
-        local target_for_ddl
-        if [ "$direction" = "forward" ]; then
-            target_for_ddl="target"
-            setup_ddl_trigger "source" "$pub_node" "$sub_node" "target" "false" "$db"
-        else
-            target_for_ddl="source"
-            setup_ddl_trigger "target" "$pub_node" "$sub_node" "source" "false" "$db"
-        fi
-
-        ocf_log info "  ✓ Created $direction replication for database: $db"
-    done
-
-    if [ "$failed" = "true" ]; then
-        return 1
-    fi
-
-    ocf_log info "✓ Created $direction replication infrastructure"
-    return 0
-}
-
 finalize_all_replication() {
     # Clean up all replication infrastructure - called when finalize_replication=true
     # This deletes whichever direction is currently active
@@ -1056,6 +976,12 @@ finalize_all_replication() {
         # Reverse replication is active (target is production)
         delete_replication_direction "reverse"
     fi
+
+    local db
+    for db in $DB_LIST; do
+        mig_ddl_remove "$OCF_RESKEY_source_cluster" "$db"
+        mig_ddl_remove "$OCF_RESKEY_target_cluster" "$db"
+    done
 
     # Clear CIB state
     ocf_log info "Clearing CIB migration state attributes"
@@ -1578,36 +1504,6 @@ discover_cluster_node() {
     return 1
 }
 
-get_replication_user() {
-    # Get replication user from .pgpass file
-    # Usage: get_replication_user [cluster_type]
-    # Looks for entries with database=replication or database=postgres
-
-    local cluster_type="${1:-source}"  # Default to source cluster
-    local pghome=$(get_cluster_pghome "$cluster_type")
-    local pgpass_file="${pghome}/.pgpass"
-
-    if [ ! -f "$pgpass_file" ]; then
-        ocf_log warn ".pgpass file not found at $pgpass_file"
-        echo "replicator"  # Default fallback
-        return 0
-    fi
-
-    # Parse .pgpass for replication user
-    # Format: hostname:port:database:username:password
-    local repl_user=$(grep -v "^#" "$pgpass_file" | grep -E ":(replication|postgres):" | head -1 | cut -d: -f4)
-
-    if [ -n "$repl_user" ]; then
-        ocf_log debug "Found replication user in .pgpass: $repl_user"
-        echo "$repl_user"
-    else
-        ocf_log warn "Could not parse replication user from .pgpass, using default"
-        echo "replicator"
-    fi
-
-    return 0
-}
-
 check_publication_exists() {
     # Check if publication exists on a given host
     # Usage: check_publication_exists "cluster_type" "hostname" "publication_name" "database"
@@ -1820,522 +1716,440 @@ ensure_reverse_replication_slots() {
     ensure_replication_slots "reverse" "$target_host" "$source_host"
 }
 
-get_subscription_state() {
-    # Get subscription state and lag
-    # Usage: get_subscription_state "cluster_type" "hostname" "subscription_name" "database"
-    # Returns: "subname|state|lag_bytes" or empty if not found
-    # State values: streaming (worker running), startup (enabled but no worker yet), disabled
-
-    local cluster_type="$1"
-    local host="$2"
-    local sub_name="$3"
-    local database="${4:-$OCF_RESKEY_pgdatabase}"  # Use provided database or fall back to parameter
-
-    # PostgreSQL 17/18: Check if worker is running via pid column
-    # If pid exists, worker is active (state='streaming')
-    # If no pid but subenabled=true, worker is starting (state='startup')
-    # If subenabled=false, subscription is disabled (state='disabled')
-    local state_info=$(run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -Atc "
-        SELECT
-            s.subname,
-            CASE
-                WHEN MAX(sr.pid) IS NOT NULL THEN 'streaming'
-                WHEN s.subenabled THEN 'startup'
-                ELSE 'disabled'
-            END as state,
-            COALESCE(
-                pg_wal_lsn_diff(
-                    (SELECT pg_current_wal_lsn()),
-                    MAX(sr.latest_end_lsn)
-                )::bigint,
-                -1
-            ) as lag_bytes
-        FROM pg_subscription s
-        LEFT JOIN pg_stat_subscription sr ON s.oid = sr.subid
-        WHERE s.subname = '${sub_name}' AND s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-        GROUP BY s.subname, s.subenabled;
-    " 2>/dev/null)
-
-    if [ -n "$state_info" ]; then
-        echo "$state_info"
-        return 0
-    else
-        return 1
-    fi
-}
-
 # ============================================================================
 # REUSABLE REPLICATION SETUP FUNCTIONS
 # ============================================================================
 
 setup_publication() {
-    # Create publication on specified node
-    # Usage: setup_publication <cluster_type> <host> <pub_name> <database> [read_only_override]
-    # Example: setup_publication "source" "pgtwin01" "pgtwin_migrate_pub_postgres" "postgres" "false"
-
-    local cluster_type="$1"  # "source" or "target"
-    local host="$2"
-    local pub_name="$3"
-    local database="$4"      # Database name
-    local read_only_override="${5:-false}"  # "true" or "false" (optional, defaults to false)
-
-    ocf_log info "Checking for publication: ${pub_name} on ${host} (database: ${database})"
-
-    if check_publication_exists "$cluster_type" "$host" "$pub_name" "$database"; then
-        ocf_log info "✓ Publication already exists: ${pub_name} on database: ${database}"
-
-        # Verify publication is configured correctly (FOR ALL TABLES)
-        local puballtables=$(run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -Atc \
-            "SELECT puballtables FROM pg_publication WHERE pubname='${pub_name}';" 2>/dev/null)
-
-        if [ "$puballtables" != "t" ]; then
-            ocf_log warn "Publication ${pub_name} exists but not configured for ALL TABLES (puballtables=${puballtables})"
-            ocf_log warn "Recommend: DROP PUBLICATION ${pub_name}; then retry migration setup"
-        else
-            ocf_log debug "✓ Publication ${pub_name} correctly configured (FOR ALL TABLES)"
-        fi
-
-        return 0
-    fi
-
-    ocf_log info "Creating publication: ${pub_name} on ${host}"
-
-    if [ "$read_only_override" = "true" ]; then
-        # Create temporary SQL file (safer than HEREDOC in async background process)
-        local tmpfile=$(mktemp)
-        cat > "$tmpfile" <<EOF
-SET default_transaction_read_only = off;
-CREATE PUBLICATION ${pub_name} FOR ALL TABLES;
-EOF
-        run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -v ON_ERROR_STOP=1 -f - < "$tmpfile" >/dev/null 2>&1
-        local rc=$?
-        rm -f "$tmpfile"
-        if [ $rc -ne 0 ]; then
-            ocf_log err "Failed to create publication: ${pub_name}"
-            return 1
-        fi
-    else
-        run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -Atc \
-            "CREATE PUBLICATION ${pub_name} FOR ALL TABLES;" >/dev/null 2>&1
-        if [ $? -ne 0 ]; then
-            ocf_log err "Failed to create publication: ${pub_name} on database: ${database}"
-            return 1
-        fi
-    fi
-
-    ocf_log info "✓ Publication created: ${pub_name} on database: ${database}"
-    return 0
+    # Usage: setup_publication <source|target> <host> <publication> <database>
+    local out
+    check_publication_exists "$1" "$2" "$3" "$4" && return 0
+    out=$(run_as_postgres_user "$1" psql -X -h "$2" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$4" -qAt \
+        -c "CREATE PUBLICATION ${3} FOR ALL TABLES" 2>&1) || {
+        ocf_log err "[${4}] Cannot create publication ${3}: ${out}"; return 1; }
 }
 
 setup_subscription() {
-    # Create subscription with immediate refresh to copy table structures
-    # Usage: setup_subscription <cluster_type> <host> <sub_name> <conn_str> <pub_name> <slot_name> <database> [read_only_override] [copy_data]
-    # Example: setup_subscription "target" "pgtwin12" "pgtwin_migrate_sub" "host=..." "pgtwin_migrate_pub" "pgtwin_migrate_slot" "postgres" "false" "true"
-
-    local cluster_type="$1"
-    local host="$2"
-    local sub_name="$3"
-    local conn_str="$4"       # Connection string (should include dbname=...)
-    local pub_name="$5"
-    local slot_name="$6"
-    local database="$7"       # Database name (for psql -d)
-    local read_only_override="${8:-false}"  # Optional, defaults to false
-    local copy_data="${9:-true}"  # Optional, defaults to true (forward direction)
-
-    ocf_log info "Checking for subscription: ${sub_name} on ${host} (database: ${database})"
-
-    if check_subscription_exists "$cluster_type" "$host" "$sub_name" "$database"; then
-        ocf_log info "✓ Subscription already exists: ${sub_name} on database: ${database}"
-        return 0
-    fi
-
-    ocf_log info "Creating subscription: ${sub_name} on ${host} (database: ${database}, copy_data=${copy_data})"
-
-    if [ "$read_only_override" = "true" ]; then
-        # Create temporary SQL file (safer than HEREDOC in async background process)
-        local tmpfile=$(mktemp)
-        cat > "$tmpfile" <<EOF
-SET default_transaction_read_only = off;
-CREATE SUBSCRIPTION ${sub_name} CONNECTION '${conn_str}' PUBLICATION ${pub_name} WITH (create_slot = true, slot_name = '${slot_name}', copy_data = ${copy_data});
-EOF
-        run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -v ON_ERROR_STOP=1 -f - < "$tmpfile" >/dev/null 2>&1
-        local rc=$?
-        rm -f "$tmpfile"
-        if [ $rc -ne 0 ]; then
-            ocf_log err "Failed to create subscription: ${sub_name} on database: ${database}"
-            return 1
-        fi
-    else
-        # Declared apart: "local x=$(...)" returns the status of local (always 0),
-        # a failed CREATE SUBSCRIPTION was reported as created (lab 2026-11-16)
-        # MIG_USE_PRESLOT=true (set by the cutover only): the slot was created on
-        # the publisher before the read-only step; use it and create the
-        # subscription disabled - the cutover advances the slot and enables it
-        local slot_opts="create_slot = true"
-        [ "${MIG_USE_PRESLOT:-false}" = "true" ] && slot_opts="create_slot = false, enabled = false"
-        local sub_output sub_rc
-        sub_output=$(run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" -c \
-            "CREATE SUBSCRIPTION ${sub_name}
-             CONNECTION '${conn_str}'
-             PUBLICATION ${pub_name}
-             WITH (${slot_opts}, slot_name = '${slot_name}', copy_data = ${copy_data});" 2>&1)
-        sub_rc=$?
-        if [ $sub_rc -ne 0 ]; then
-            ocf_log err "Failed to create subscription: ${sub_name} on database: ${database}"
-            ocf_log err "Error output: $sub_output"
-            return 1
-        fi
-    fi
-
-    ocf_log info "✓ Subscription created: ${sub_name} on database: ${database}"
-    ocf_log info "   Initial table sync started (copy_data=${copy_data})"
-
-    return 0
+    # Usage: setup_subscription <source|target> <host> <subscription> <conninfo> <publication> <slot> <database> <copy_data: true|false>
+    # MIG_USE_PRESLOT=true (cutover): the slot exists already; the subscription
+    # is created disabled, the cutover advances the slot and enables it
+    local out slot_opts="create_slot = true"
+    case "$8" in true|false) ;; *) ocf_log err "setup_subscription: copy_data must be true or false, not '$8'"; return 1 ;; esac
+    check_subscription_exists "$1" "$2" "$3" "$7" && return 0
+    [ "${MIG_USE_PRESLOT:-false}" = "true" ] && slot_opts="create_slot = false, enabled = false"
+    out=$(run_as_postgres_user "$1" psql -X -h "$2" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$7" -qAt \
+        -c "CREATE SUBSCRIPTION ${3} CONNECTION '${4}' PUBLICATION ${5} WITH (${slot_opts}, slot_name = '${6}', copy_data = ${8})" 2>&1) || {
+        ocf_log err "[${7}] Cannot create subscription ${3}: ${out}"; return 1; }
 }
 
 #######################################################################
 # Unified database-level replication setup (handles both forward and reverse)
 #######################################################################
 
-setup_database_replication() {
-    # Set up complete replication for ONE database (forward or reverse direction)
-    # This is a self-contained function - only knows about this database
-    #
-    # Usage: setup_database_replication "db_name" "direction" "source_node" "target_node" ["skip_schema_copy"] ["create_disabled"] ["read_only_override"]
-    #
-    # Arguments:
-    #   db                  - Database name
-    #   direction           - "forward" or "reverse"
-    #   source_node         - Source node hostname (for logging)
-    #   target_node         - Target node hostname (for logging)
-    #   skip_schema_copy    - Optional: "true" to skip schema copy, defaults to "false"
-    #   create_disabled     - Optional: "true" to create disabled subscription, defaults to "false"
-    #   read_only_override  - Optional: "true" to override read_only for subscription creation, defaults to "false"
-    #
-    # Returns: 0 on success, 1 on failure
-
-    local db="$1"
-    local direction="$2"
-    local source_node="$3"
-    local target_node="$4"
-    local skip_schema_copy="${5:-false}"
-    local create_disabled="${6:-false}"
-    local read_only_override="${7:-false}"
-    # copy_data of the subscription: "true" (copy the tables first), "false"
-    # (the subscriber has the data already), or "" for the old default (true
-    # forward, false reverse). A cutover always passes false, a new database
-    # always true.
-    local copy_data_arg="${8:-}"
-
-    # Validate direction
-    if [ "$direction" != "forward" ] && [ "$direction" != "reverse" ]; then
-        ocf_log err "Invalid direction: $direction (must be 'forward' or 'reverse')"
-        return 1
-    fi
-
-    # Determine source and target based on direction
-    local pub_cluster_type=""
-    local pub_host=""
-    local sub_cluster_type=""
-    local sub_host=""
-    local pub_name=""
-    local sub_name=""
-    local slot_name=""
-
-    if [ "$direction" = "forward" ]; then
-        # Forward: source -> target
-        pub_cluster_type="source"
-        pub_host="$OCF_RESKEY_source_replication_vip"
-        sub_cluster_type="target"
-        sub_host="$OCF_RESKEY_target_replication_vip"
-        pub_name="pgtwin_migrate_forward_pub_${db}"
-        sub_name="pgtwin_migrate_forward_sub_${db}"
-        slot_name="pgtwin_migrate_forward_slot_${db}"
-    else
-        # Reverse: target -> source
-        pub_cluster_type="target"
-        pub_host="$OCF_RESKEY_target_replication_vip"
-        sub_cluster_type="source"
-        sub_host="$OCF_RESKEY_source_replication_vip"
-        pub_name="pgtwin_migrate_reverse_pub_${db}"
-        sub_name="pgtwin_migrate_reverse_sub_${db}"
-        slot_name="pgtwin_migrate_reverse_slot_${db}"
-    fi
-
-    ocf_log info "=========================================="
-    ocf_log info "Setting up ${direction} replication for database: ${db}"
-    ocf_log info "  Publication: ${pub_cluster_type} ($pub_host)"
-    ocf_log info "  Subscription: ${sub_cluster_type} ($sub_host)"
-    ocf_log info "  Schema copy: $([ "$skip_schema_copy" = "true" ] && echo "SKIPPED" || echo "ENABLED")"
-    ocf_log info "  Create disabled: $([ "$create_disabled" = "true" ] && echo "YES" || echo "NO")"
-    ocf_log info "=========================================="
-
-    # Step 1: Create publication on source
-    ocf_log info "[${db}] Step 1: Creating publication on ${pub_cluster_type}"
-    if ! setup_publication "$pub_cluster_type" "$pub_host" "$pub_name" "$db" "false"; then
-        ocf_log err "[${db}] Failed to create publication"
-        return 1
-    fi
-    ocf_log info "[${db}] ✓ Publication created on ${pub_cluster_type}"
-
-    # Step 2a: Ensure database exists on target
-    ocf_log info "[${db}] Step 2a: Ensuring database exists on ${sub_cluster_type}"
-    local db_exists=$(run_as_postgres_user "$sub_cluster_type" psql -h "$sub_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d postgres -Atc \
-        "SELECT 1 FROM pg_database WHERE datname = '$db';" 2>/dev/null)
-
-    if [ "$db_exists" != "1" ]; then
-        ocf_log info "[${db}] Creating database on ${sub_cluster_type} cluster"
-        local create_output create_rc
-        create_output=$(run_as_postgres_user "$sub_cluster_type" psql -h "$sub_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d postgres -c \
-            "CREATE DATABASE \"$db\";" 2>&1)
-        create_rc=$?
-        if [ $create_rc -ne 0 ]; then
-            ocf_log err "[${db}] Failed to create database on ${sub_cluster_type} cluster"
-            ocf_log err "[${db}] Error output: $create_output"
-            # Cleanup publication since we failed
-            ocf_log err "[${db}] Cleaning up publication"
-            run_as_postgres_user "$pub_cluster_type" psql -h "$pub_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$db" -Atc \
-                "DROP PUBLICATION IF EXISTS ${pub_name};" >/dev/null 2>&1
-            return 1
-        fi
-        ocf_log info "[${db}] ✓ Database created on ${sub_cluster_type}"
-    else
-        ocf_log info "[${db}] ✓ Database already exists on ${sub_cluster_type}"
-    fi
-
-    # Step 2b: Copy schema from source to target (unless skipped)
-    if [ "$skip_schema_copy" = "true" ]; then
-        ocf_log info "[${db}] Step 2b: Schema copy SKIPPED (skip_schema_copy=true)"
-    else
-        ocf_log info "[${db}] Step 2b: Copying schema from ${pub_cluster_type} to ${sub_cluster_type}"
-
-        # Use custom format dump with selective TOC restoration
-        # This approach avoids copying problematic objects (functions, event triggers, publications)
-        # while ensuring correct dependency order (sequences before tables, etc.)
-
-        # Create temporary files for dump and TOC (in postgres-writable directory)
-        local tmp_dir=$(get_cluster_pghome "$pub_cluster_type")
-        local dump_file="${tmp_dir}/tmp_pgtwin_migrate_schema_${direction}_${db}_$$.dump"
-        local toc_file="${tmp_dir}/tmp_pgtwin_migrate_toc_${direction}_${db}_$$.list"
-        local filtered_toc="${tmp_dir}/tmp_pgtwin_migrate_filtered_${direction}_${db}_$$.list"
-
-        # Step 1: Create custom format dump
-        ocf_log debug "[${db}] Creating dump: $dump_file"
-        run_as_postgres_user "$pub_cluster_type" pg_dump -Fc --schema-only --no-owner --no-privileges \
-            -h "$pub_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" \
-            -d "$db" -f "$dump_file" 2>/dev/null
-        local dump_rc=$?
-        ocf_log debug "[${db}] pg_dump exit code: $dump_rc"
-
-        if [ $dump_rc -ne 0 ]; then
-            ocf_log info "[${db}] No tables to copy (empty database or pg_dump failed)"
-            rm -f "$dump_file" "$toc_file" "$filtered_toc"
-        else
-            # Check if dump file was created
-            if [ ! -f "$dump_file" ]; then
-                ocf_log err "[${db}] Dump file not created: $dump_file"
-                return 1
-            fi
-            ocf_log debug "[${db}] Dump file created: $(ls -lh $dump_file 2>&1)"
-
-            # Step 2: Extract TOC from dump (using bash to avoid shell redirection issues)
-            ocf_log debug "[${db}] Extracting TOC to: $toc_file"
-            run_as_postgres_user "$pub_cluster_type" bash -c "pg_restore --list '$dump_file' > '$toc_file' 2>/dev/null"
-
-            # Check if TOC file was created
-            if [ ! -f "$toc_file" ]; then
-                ocf_log err "[${db}] TOC file not created: $toc_file"
-                rm -f "$dump_file"
-                return 1
-            fi
-            ocf_log debug "[${db}] TOC entries: $(wc -l < $toc_file 2>&1)"
-
-            # Step 3: Filter TOC to include only table-related objects
-            # Include: TABLE, SEQUENCE, DEFAULT, CONSTRAINT, FK CONSTRAINT
-            # Exclude: FUNCTION, EVENT TRIGGER, PUBLICATION (these cause problems)
-            # IMPORTANT: Run as postgres user to ensure correct file permissions
-            ocf_log debug "[${db}] Filtering TOC to: $filtered_toc"
-            run_as_postgres_user "$pub_cluster_type" bash -c "grep -E ' (TABLE|SEQUENCE|DEFAULT|CONSTRAINT|FK) ' '$toc_file' | grep -v 'FUNCTION\|EVENT TRIGGER\|PUBLICATION' > '$filtered_toc' 2>/dev/null"
-
-            # Check if filtered TOC has content
-            if [ ! -f "$filtered_toc" ] || [ ! -s "$filtered_toc" ]; then
-                ocf_log warn "[${db}] No table objects found in schema dump"
-                rm -f "$dump_file" "$toc_file" "$filtered_toc"
-                # Continue - not fatal, might be empty database
-            else
-                ocf_log debug "[${db}] Filtered TOC entries: $(wc -l < $filtered_toc 2>&1)"
-
-                # Step 4: Restore using filtered TOC
-                ocf_log debug "[${db}] Restoring schema to ${sub_cluster_type}"
-                local restore_output restore_rc
-                restore_output=$(run_as_postgres_user "$sub_cluster_type" pg_restore --use-list="$filtered_toc" \
-                    --no-owner --no-privileges \
-                    -h "$sub_host" -p "$OCF_RESKEY_pgport" \
-                    -U "$OCF_RESKEY_migration_dbuser" -d "$db" "$dump_file" 2>&1)
-                restore_rc=$?
-                ocf_log debug "[${db}] pg_restore exit code: $restore_rc, output: $restore_output"
-
-                # Clean up temporary files
-                rm -f "$dump_file" "$toc_file" "$filtered_toc"
-
-                if [ $restore_rc -eq 0 ]; then
-                    ocf_log info "[${db}] ✓ Schema copied to ${sub_cluster_type} (custom format with TOC filtering)"
-                else
-                    ocf_log warn "[${db}] Schema copy had warnings (exit code: $restore_rc)"
-                    ocf_log warn "[${db}] Output: $restore_output"
-                    # Don't fail - this may be OK if tables already exist
-                fi
-            fi
-        fi
-    fi
-
-    # Step 3: Create subscription on target
-    if [ "$create_disabled" = "true" ]; then
-        ocf_log info "[${db}] Step 3: Creating DISABLED subscription on ${sub_cluster_type}"
-        local conn_str="host=${pub_host} port=${OCF_RESKEY_pgport} dbname=${db} user=${OCF_RESKEY_migration_dbuser}"
-
-        if ! setup_subscription_disabled "$sub_cluster_type" "$sub_host" "$sub_name" \
-            "$pub_name" "$slot_name" "$pub_host" "$db" "$read_only_override"; then
-            ocf_log err "[${db}] Failed to create disabled subscription"
-            # Cleanup publication
-            ocf_log err "[${db}] Cleaning up publication"
-            run_as_postgres_user "$pub_cluster_type" psql -h "$pub_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$db" -Atc \
-                "DROP PUBLICATION IF EXISTS ${pub_name};" >/dev/null 2>&1
-            return 1
-        fi
-        ocf_log info "[${db}] ✓ DISABLED subscription created on ${sub_cluster_type}"
-    else
-        ocf_log info "[${db}] Step 3: Creating ENABLED subscription on ${sub_cluster_type}"
-        local conn_str="host=${pub_host} port=${OCF_RESKEY_pgport} dbname=${db} user=${OCF_RESKEY_migration_dbuser}"
-
-        # Reverse direction's subscriber is the old production side, which already
-        # has all the data - it was the source. copy_data=true there makes the
-        # initial tablesync worker try to COPY rows that already exist, which
-        # fails on the first primary key and never reaches streaming state.
-        local copy_data_for_direction="true"
-        [ "$direction" = "reverse" ] && copy_data_for_direction="false"
-        # dmkif 1.8.2 run C: after a cutover BACK, the forward target is not
-        # empty either; copy_data=true failed on the first primary key and the
-        # mirror never started. The caller knows: cutover -> false.
-        [ -n "$copy_data_arg" ] && copy_data_for_direction="$copy_data_arg"
-
-        if ! setup_subscription "$sub_cluster_type" "$sub_host" "$sub_name" "$conn_str" "$pub_name" "$slot_name" "$db" "false" "$copy_data_for_direction"; then
-            ocf_log err "[${db}] Failed to create subscription"
-            # Cleanup publication
-            ocf_log err "[${db}] Cleaning up publication"
-            run_as_postgres_user "$pub_cluster_type" psql -h "$pub_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$db" -Atc \
-                "DROP PUBLICATION IF EXISTS ${pub_name};" >/dev/null 2>&1
-            return 1
-        fi
-        ocf_log info "[${db}] ✓ ENABLED subscription created on ${sub_cluster_type}"
-    fi
-
-    # Debug: Verify subscription is in the correct database
-    local verify_sub=$(run_as_postgres_user "$sub_cluster_type" psql -h "$sub_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$db" -Atc \
-        "SELECT subname FROM pg_subscription WHERE subname = '${sub_name}' AND subdbid = (SELECT oid FROM pg_database WHERE datname = current_database());" 2>/dev/null)
-    if [ "$verify_sub" = "$sub_name" ]; then
-        ocf_log info "[${db}] ✓ Subscription verified in correct database"
-    else
-        # Fatal since 2.1.0: before, a cutover went on without any subscription of
-        # the new direction (lab 2026-11-16: CREATE SUBSCRIPTION refused in the
-        # read-only old production, reported as created)
-        ocf_log err "[${db}] Subscription ${sub_name} not found on ${sub_cluster_type} after creating it: ${direction} replication of ${db} is not set up"
-        return 1
-    fi
-
-    ocf_log info "[${db}] ✓ ${direction} replication setup complete"
-    return 0
-}
-
 #######################################################################
 # Database-level forward replication setup (legacy wrapper)
 #######################################################################
 
-# Create subscription with enabled=false (for reverse replication preparation)
-# Args: cluster_type, host, sub_name, pub_name, slot_name, source_host, database, [read_only_override]
-setup_subscription_disabled() {
-    local cluster_type=$1
-    local host=$2
-    local sub_name=$3
-    local pub_name=$4
-    local slot_name=$5
-    local source_host=$6
-    local database=$7
-    local read_only_override="${8:-false}"  # Optional, defaults to false
+# ---------------------------------------------------------------------------
+# Schema: copy, changes during the migration, checks (2.3.0)
+# ---------------------------------------------------------------------------
 
-    # Check if subscription already exists
-    local exists=$(run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" \
-        -U "$OCF_RESKEY_migration_dbuser" -d "$database" -Atc \
-        "SELECT EXISTS(SELECT 1 FROM pg_subscription WHERE subname = '${sub_name}' AND subdbid = (SELECT oid FROM pg_database WHERE datname = current_database()));" 2>/dev/null)
+# SQL from stdin in database $2 on the primary of cluster $1, stops at the first
+# error. Not subject to the agent's own DDL trigger.
+mig_sql_script() {
+    PGPASSFILE="$(mig_passfile "$1")" PGCONNECT_TIMEOUT=5 PGOPTIONS="-c pgtwin_migrate.allow_ddl=on -c client_min_messages=warning" \
+        psql -X -h "$(mig_replication_vip "$1")" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$2" -qAt -v ON_ERROR_STOP=1 -f - 2>&1
+}
 
-    if [ "$exists" = "t" ]; then
-        ocf_log info "Subscription ${sub_name} already exists on ${host} (database: ${database})"
+# Schema changes on production go through the mirror itself: an event trigger
+# writes the statement into pgtwin_migrate.ddl_queue, and on the subscriber a
+# trigger on that table runs it, in order with the data and only if committed.
+mig_ddl_kit() {
+    cat <<'PGTWIN_KIT'
+CREATE SCHEMA IF NOT EXISTS pgtwin_migrate;
+COMMENT ON SCHEMA pgtwin_migrate IS 'pgtwin-migrate: carries schema changes to the other cluster; removed by finalize_replication';
+CREATE TABLE IF NOT EXISTS pgtwin_migrate.ddl_queue(
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    tag text NOT NULL, role text NOT NULL, search_path text NOT NULL, statement text NOT NULL);
+-- Unlogged: not published, and empty after a crash or failover. No row means "block".
+CREATE UNLOGGED TABLE IF NOT EXISTS pgtwin_migrate.state(id int PRIMARY KEY, mode text NOT NULL);
 
-        # Check if it's enabled
-        local is_enabled=$(run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" \
-            -U "$OCF_RESKEY_migration_dbuser" -d "$database" -Atc \
-            "SELECT subenabled FROM pg_subscription WHERE subname = '${sub_name}' AND subdbid = (SELECT oid FROM pg_database WHERE datname = current_database());" 2>/dev/null)
+-- The statement without comments and with every literal and quoted name reduced to ''
+CREATE OR REPLACE FUNCTION pgtwin_migrate.code_only(q text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $kit$
+DECLARE res text := ''; m text; n int; depth int;
+BEGIN
+    WHILE q <> '' LOOP
+        m := substring(q from '^[^''"$/;eE-]+');
+        IF m IS NOT NULL THEN res := res || m; q := substr(q, length(m) + 1); CONTINUE; END IF;
+        IF q ~ '^--' THEN
+            n := strpos(q, E'\n'); q := CASE WHEN n = 0 THEN '' ELSE substr(q, n) END; res := res || ' ';
+        ELSIF q ~ '^/\*' THEN
+            depth := 1; q := substr(q, 3);
+            WHILE depth > 0 AND q <> '' LOOP
+                IF left(q, 2) = '/*' THEN depth := depth + 1; q := substr(q, 3);
+                ELSIF left(q, 2) = '*/' THEN depth := depth - 1; q := substr(q, 3);
+                ELSE q := substr(q, 1 + greatest(1, length(coalesce(substring(q from '^[^*/]+'), '')))); END IF;
+            END LOOP;
+            res := res || ' ';
+        ELSIF q ~ '^[eE]''' AND res !~ '[[:alnum:]_]$' THEN
+            m := substring(q from '^[eE]''(?:[^''\\]|\\.|'''')*''');
+            IF m IS NULL THEN RETURN res || ';?'; END IF;
+            res := res || ''''''; q := substr(q, length(m) + 1);
+        ELSIF q ~ '^''' THEN
+            m := substring(q from '^''(?:[^'']|'''')*''');
+            IF m IS NULL THEN RETURN res || ';?'; END IF;
+            res := res || ''''''; q := substr(q, length(m) + 1);
+        ELSIF q ~ '^"' THEN
+            m := substring(q from '^"(?:[^"]|"")*"');
+            IF m IS NULL THEN RETURN res || ';?'; END IF;
+            res := res || ''''''; q := substr(q, length(m) + 1);
+        ELSIF q ~ '^\$([[:alpha:]_][[:alnum:]_]*)?\$' AND res !~ '[[:alnum:]_]$' THEN
+            m := substring(q from '^(\$(?:[[:alpha:]_][[:alnum:]_]*)?\$)');
+            q := substr(q, length(m) + 1); n := strpos(q, m);
+            IF n = 0 THEN RETURN res || ';?'; END IF;
+            res := res || ''''''; q := substr(q, n + length(m));
+        ELSE
+            res := res || left(q, 1); q := substr(q, 2);
+        END IF;
+    END LOOP;
+    RETURN res;
+END $kit$;
 
-        if [ "$is_enabled" = "t" ]; then
-            ocf_log warn "Subscription ${sub_name} is ENABLED (expected disabled for preparation)"
-        else
-            ocf_log info "✓ Subscription ${sub_name} is correctly DISABLED (ready for cutover)"
-        fi
-        return 0
+-- Event trigger on the publisher. SECURITY DEFINER: applications have no rights
+-- on this schema. The caller's search_path is needed for the queue, so it is
+-- read first and replaced before anything that could be looked up through it.
+CREATE OR REPLACE FUNCTION pgtwin_migrate.on_ddl() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER AS $kit$
+DECLARE sp text; r text; m text; q text; code text; bad text; keep boolean;
+BEGIN
+    sp := pg_catalog.current_setting('search_path');
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
+    -- Not schema: the agent's own objects, contents, storage
+    keep := coalesce(current_setting('pgtwin_migrate.allow_ddl', true), '') <> 'on'
+        AND tg_tag !~ '(PUBLICATION|SUBSCRIPTION)$' AND tg_tag NOT IN ('REFRESH MATERIALIZED VIEW', 'REINDEX');
+    IF keep AND tg_event = 'ddl_command_end' THEN
+        keep := tg_tag !~ '^DROP ' AND NOT coalesce((SELECT bool_and(coalesce(schema_name, '') = 'pg_temp') FROM pg_event_trigger_ddl_commands()), true);
+    ELSIF keep AND tg_event = 'sql_drop' THEN
+        keep := tg_tag ~ '^DROP ' AND NOT coalesce((SELECT bool_and(is_temporary) FROM pg_event_trigger_dropped_objects()), true);
+    END IF;
+    IF keep THEN
+        -- FOR SHARE until commit: switching the mode waits for running changes
+        SELECT mode INTO m FROM pgtwin_migrate.state WHERE id = 1 FOR SHARE;
+        IF m IS NULL OR m NOT IN ('queue', 'copy') THEN
+            RAISE EXCEPTION 'pgtwin-migrate: no schema changes right now (%)', tg_tag
+                USING ERRCODE = 'object_not_in_prerequisite_state',
+                      HINT = 'They are refused while a migration is set up, during a cutover and on the cluster that is not production.';
+        END IF;
+        q := current_query();
+        code := pgtwin_migrate.code_only(q);
+        IF m = 'copy' AND tg_tag = 'ALTER TABLE' AND code ~* '\m(drop|rename|set\s+schema)\M' THEN
+            -- Rows written while the table is being copied still have the old names
+            RAISE EXCEPTION 'pgtwin-migrate: nothing can be dropped or renamed in a table during the initial copy'
+                USING ERRCODE = 'object_not_in_prerequisite_state', HINT = 'Adding is possible. Try again when all tables are copied.';
+        END IF;
+        IF tg_event = 'table_rewrite' THEN
+            -- New values are computed anew on the other side
+            SELECT string_agg(attname, ', ') INTO bad FROM pg_attribute a LEFT JOIN pg_attrdef d ON adrelid = attrelid AND adnum = attnum
+             WHERE attrelid = pg_event_trigger_table_rewrite_oid() AND attnum > 0 AND NOT attisdropped
+               AND pg_event_trigger_table_rewrite_reason() & 2 <> 0
+               AND a.xmin::text::bigint >= pg_current_xact_id()::xid::text::bigint
+               AND (attidentity <> '' OR adbin::text ~ 'SQLVALUEFUNCTION|NEXTVALUEEXPR' OR EXISTS (
+                    SELECT 1 FROM regexp_matches(adbin::text, ':(?:funcid|opfuncid) (\d+)', 'g') f JOIN pg_proc p ON p.oid = f[1]::oid WHERE provolatile <> 'i'));
+        ELSIF tg_tag = 'ALTER TABLE' THEN
+            SELECT string_agg(attname, ', ') INTO bad FROM pg_event_trigger_ddl_commands() c
+              JOIN pg_attribute a ON a.attrelid = c.objid AND c.classid = 'pg_class'::regclass
+              JOIN pg_attrdef d ON adrelid = attrelid AND adnum = attnum
+             WHERE atthasmissing AND a.xmin::text::bigint >= pg_current_xact_id()::xid::text::bigint
+               AND (adbin::text ~ 'SQLVALUEFUNCTION|NEXTVALUEEXPR' OR EXISTS (
+                    SELECT 1 FROM regexp_matches(adbin::text, ':(?:funcid|opfuncid) (\d+)', 'g') f JOIN pg_proc p ON p.oid = f[1]::oid WHERE provolatile <> 'i'));
+        END IF;
+        IF bad IS NOT NULL THEN
+            RAISE EXCEPTION 'pgtwin-migrate: the default of new column % gives other values on the other cluster', bad
+                USING ERRCODE = 'feature_not_supported',
+                      HINT = 'Add the column without a default, then ALTER COLUMN ... SET DEFAULT, then fill it with UPDATE.';
+        END IF;
+        IF tg_event <> 'table_rewrite' THEN
+            IF tg_tag IN ('CREATE TABLE AS', 'SELECT INTO') THEN
+                RAISE EXCEPTION 'pgtwin-migrate: % is not possible during a migration', tg_tag
+                    USING ERRCODE = 'feature_not_supported', HINT = 'Use CREATE TABLE, then INSERT ... SELECT.';
+            END IF;
+            IF code ~ ';\s*[^\s;]' OR code !~* '^\s*(create|alter|drop|comment|grant|revoke|security|import|reassign)\M' THEN
+                RAISE EXCEPTION 'pgtwin-migrate: % inside a function, a DO block or together with other statements cannot be carried over', tg_tag
+                    USING ERRCODE = 'feature_not_supported', HINT = 'During a migration send every schema change as a statement of its own.';
+            END IF;
+            IF tg_tag ~ 'INDEX$' AND code ~* '\mconcurrently\M' THEN
+                q := regexp_replace(q, '\mconcurrently\M', '', 'i');
+            END IF;
+            r := current_setting('role');
+            INSERT INTO pgtwin_migrate.ddl_queue(tag, role, search_path, statement)
+                VALUES (tg_tag, CASE WHEN r = 'none' THEN session_user ELSE r END, sp, q);
+        END IF;
+    END IF;
+    PERFORM set_config('search_path', sp, true);
+END $kit$;
+
+-- Trigger on the subscriber: runs in the apply worker, in the transaction and
+-- at the position of the original statement, as the same role
+CREATE OR REPLACE FUNCTION pgtwin_migrate.replay() RETURNS trigger LANGUAGE plpgsql AS $kit$
+DECLARE sp text := pg_catalog.current_setting('search_path');
+BEGIN
+    RAISE LOG 'pgtwin-migrate: replaying % as %: %', NEW.tag, NEW.role, NEW.statement;
+    PERFORM pg_catalog.set_config('search_path', NEW.search_path, true);
+    PERFORM pg_catalog.set_config('role', NEW.role, true);
+    EXECUTE NEW.statement;
+    PERFORM pg_catalog.set_config('role', 'none', true);
+    PERFORM pg_catalog.set_config('search_path', sp, true);
+    RETURN NULL;
+END $kit$;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgtwin_migrate FROM PUBLIC;
+DROP TRIGGER IF EXISTS replay ON pgtwin_migrate.ddl_queue;
+CREATE TRIGGER replay AFTER INSERT ON pgtwin_migrate.ddl_queue FOR EACH ROW EXECUTE FUNCTION pgtwin_migrate.replay();
+ALTER TABLE pgtwin_migrate.ddl_queue ENABLE REPLICA TRIGGER replay;
+DROP EVENT TRIGGER IF EXISTS pgtwin_migrate_end;
+DROP EVENT TRIGGER IF EXISTS pgtwin_migrate_drop;
+DROP EVENT TRIGGER IF EXISTS pgtwin_migrate_rewrite;
+CREATE EVENT TRIGGER pgtwin_migrate_end ON ddl_command_end EXECUTE FUNCTION pgtwin_migrate.on_ddl();
+CREATE EVENT TRIGGER pgtwin_migrate_drop ON sql_drop EXECUTE FUNCTION pgtwin_migrate.on_ddl();
+CREATE EVENT TRIGGER pgtwin_migrate_rewrite ON table_rewrite EXECUTE FUNCTION pgtwin_migrate.on_ddl();
+PGTWIN_KIT
+}
+
+# What schema changes may do on cluster $1, database $2: "queue" (carried over),
+# "copy" (the same, but nothing dropped or renamed in tables) or "block". Waits
+# up to 30 s for running schema changes.
+mig_ddl_mode() {
+    local out
+    out=$(mig_sql_script "$1" "$2" <<< "SET lock_timeout = '30s'; INSERT INTO pgtwin_migrate.state VALUES (1, '$3') ON CONFLICT (id) DO UPDATE SET mode = excluded.mode;") || {
+        ocf_log err "[$2] Cannot set the mode for schema changes on $1 to $3: ${out}"; return 1; }
+}
+
+# Install the kit on cluster $1, database $2, blocking, with an empty queue
+mig_ddl_install() {
+    local out end=$((SECONDS + 60))
+    out=$( { echo "BEGIN;"; mig_ddl_kit; echo "DELETE FROM pgtwin_migrate.ddl_queue; INSERT INTO pgtwin_migrate.state VALUES (1, 'block') ON CONFLICT (id) DO UPDATE SET mode = 'block'; COMMIT; SELECT pg_snapshot_xmax(pg_current_snapshot());"; } | mig_sql_script "$1" "$2") || {
+        ocf_log err "[$2] Cannot install the schema change queue on $1: ${out}"; return 1; }
+    out="${out##*$'\n'}"
+    [[ "$out" =~ ^[0-9]+$ ]] || { ocf_log err "[$2] Unexpected answer from $1: ${out}"; return 1; }
+    # Transactions that changed something before the trigger existed
+    while [ "$(mig_sql "$1" "$2" "SELECT pg_snapshot_xmin(pg_current_snapshot()) >= '${out}'::xid8" 2>/dev/null)" != "t" ]; do
+        [ $SECONDS -lt $end ] || { ocf_log err "[$2] A transaction on $1 has been open for over 60 s: end it, then start again"; return 1; }
+        sleep 1
+    done
+}
+
+mig_ddl_remove() {
+    mig_sql_script "$1" "$2" <<< "DROP SCHEMA IF EXISTS pgtwin_migrate CASCADE;" >/dev/null || ocf_log warn "[$2] Cannot remove schema pgtwin_migrate on $1"
+}
+
+# Checks of database $2 on its publisher $1. Prints what cannot be migrated,
+# one line each; returns 1 if there is something or the check fails.
+mig_database_valid() {
+    local pub="$1" db="$2" sub out roles there r bad=0
+    sub=$(mig_other_cluster "$pub")
+
+    out=$(mig_sql "$pub" "$db" "SELECT format('ALTER TABLE %I.%I REPLICA IDENTITY FULL;', nspname, relname) FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE relkind = 'r' AND relpersistence = 'p' AND nspname NOT IN ('pg_catalog', 'information_schema', 'pgtwin_migrate') AND (relreplident = 'n' OR (relreplident = 'd' AND NOT EXISTS (SELECT 1 FROM pg_index WHERE indrelid = c.oid AND indisprimary))) ORDER BY 1" 2>&1) || { echo "[$db] cannot be checked: $out"; return 1; }
+    if [ -n "$out" ]; then
+        echo "[$db] tables without a primary key: UPDATE and DELETE would fail on production once the mirror runs. Add a key, or run in database $db: $(tr '\n' ' ' <<< "$out")"
+        bad=1
     fi
 
-    # Build connection string
-    local conn_str="host=${source_host} port=${OCF_RESKEY_pgport} dbname=${database} user=${OCF_RESKEY_migration_dbuser}"
-
-    ocf_log info "Creating DISABLED subscription: ${sub_name} on ${host} (database: ${database})"
-    ocf_log info "   This creates replication slot on ${source_host} but doesn't start replication"
-
-    if [ "$read_only_override" = "true" ]; then
-        # Create temporary SQL file with read_only override (for cutover when source is read-only)
-        local tmpfile=$(mktemp)
-        cat > "$tmpfile" <<EOF
-SET default_transaction_read_only = off;
-CREATE SUBSCRIPTION ${sub_name}
-CONNECTION '${conn_str}'
-PUBLICATION ${pub_name}
-WITH (
-  enabled = false,
-  create_slot = true,
-  slot_name = '${slot_name}',
-  copy_data = false
-);
-EOF
-        run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" \
-            -U "$OCF_RESKEY_migration_dbuser" -d "$database" -v ON_ERROR_STOP=1 -f - < "$tmpfile" >/dev/null 2>&1
-        local rc=$?
-        rm -f "$tmpfile"
-        if [ $rc -ne 0 ]; then
-            ocf_log err "Failed to create disabled subscription: ${sub_name}"
-            return 1
-        fi
-    else
-        # Normal mode (no read_only override needed)
-        run_as_postgres_user "$cluster_type" psql -h "$host" -p "$OCF_RESKEY_pgport" \
-            -U "$OCF_RESKEY_migration_dbuser" -d "$database" -c \
-            "CREATE SUBSCRIPTION ${sub_name}
-             CONNECTION '${conn_str}'
-             PUBLICATION ${pub_name}
-             WITH (
-               enabled = false,
-               create_slot = true,
-               slot_name = '${slot_name}',
-               copy_data = false
-             );" >/dev/null 2>&1
-
-        if [ $? -ne 0 ]; then
-            ocf_log err "Failed to create disabled subscription: ${sub_name}"
-            return 1
+    if ! ocf_is_true "$OCF_RESKEY_accept_unmirrored"; then
+        out=$(mig_sql "$pub" "$db" "SELECT 'unlogged table ' || c.oid::regclass FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE relkind = 'r' AND relpersistence = 'u' AND nspname <> 'pgtwin_migrate' UNION ALL SELECT count(*) || ' large object(s)' FROM pg_largeobject_metadata HAVING count(*) > 0" 2>&1) || { echo "[$db] cannot be checked: $out"; return 1; }
+        if [ -n "$out" ]; then
+            echo "[$db] not carried over by logical replication: $(paste -sd, <<< "$out"). Copy them by hand and set accept_unmirrored=true"
+            bad=1
         fi
     fi
 
-    ocf_log info "✓ Disabled subscription created: ${sub_name}"
-    ocf_log info "   Replication slot '${slot_name}' is now preserving WAL on ${source_host}"
-    return 0
+    # Roles that own something in the database or have rights in it
+    roles=$(mig_sql "$pub" "$db" "SELECT DISTINCT rolname FROM pg_shdepend JOIN pg_roles r ON r.oid = refobjid WHERE refclassid = 'pg_authid'::regclass AND rolname !~ '^pg_' AND (dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) OR (classid = 'pg_database'::regclass AND objid = (SELECT oid FROM pg_database WHERE datname = current_database())))" 2>&1) || { echo "[$db] cannot be checked: $roles"; return 1; }
+    there=$(mig_sql "$sub" postgres "SELECT rolname FROM pg_roles" 2>&1) || { echo "[$db] cannot read the roles of $sub: $there"; return 1; }
+    out=""
+    while IFS= read -r r; do
+        [ -z "$r" ] || grep -qxF -- "$r" <<< "$there" || out="${out:+$out, }$r"
+    done <<< "$roles"
+    if [ -n "$out" ]; then
+        echo "[$db] roles missing on $sub: $out (README, Preparing the clusters)"
+        bad=1
+    fi
+    return $bad
+}
+
+# Copy the whole schema of database $3 from cluster $1 to cluster $2: all
+# objects with owners and rights, and the database itself with its settings if
+# it does not exist. An existing database must be empty.
+mig_copy_schema() {
+    local pub="$1" sub="$2" db="$3" exists count dir list rc=0 out created=false
+    local -a from to
+    exists=$(mig_sql "$sub" postgres "SELECT count(*) FROM pg_database WHERE datname = '${db}'" 2>/dev/null)
+    case "$exists" in
+        0) created=true ;;
+        1) count=$(mig_sql "$sub" "$db" "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'pgtwin_migrate') AND relkind IN ('r', 'p', 'v', 'm', 'S', 'f') AND NOT EXISTS (SELECT 1 FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = c.oid AND deptype = 'e')" 2>/dev/null)
+           if [ "$count" != "0" ]; then
+               ocf_exit_reason "Database ${db} on ${sub} is not empty (${count:-?} objects): the copy needs an empty one. Check what it holds, then drop it"
+               return 1
+           fi ;;
+        *) ocf_log err "[${db}] ${sub} does not answer"; return 1 ;;
+    esac
+    # The dump belongs to postgres, the list is written by root: not in that directory
+    dir=$(mktemp -d "${HA_RSCTMP}/pgtwin-migrate.XXXXXX") && chown postgres "$dir" && \
+        list=$(mktemp "${HA_RSCTMP}/pgtwin-migrate-list.XXXXXX") && chmod 0644 "$list" || return 1
+    from=(-h "$(mig_replication_vip "$pub")" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser")
+    to=(-h "$(mig_replication_vip "$sub")" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser")
+    if [ "$created" = "true" ]; then to+=(--create -d postgres); else to+=(--single-transaction -d "$db"); fi
+    if ! out=$(run_as_postgres_user "$(mig_side "$pub")" pg_dump -Fc --schema-only --create --no-publications --no-subscriptions --no-tablespaces \
+                   --exclude-schema=pgtwin_migrate "${from[@]}" -d "$db" -f "$dir/dump" 2>&1); then
+        ocf_log err "[${db}] pg_dump: ${out}"; rc=1
+    elif ! run_as_postgres_user "$(mig_side "$pub")" pg_restore -l "$dir/dump" 2>/dev/null | grep -v ' EVENT TRIGGER - pgtwin_migrate_' > "$list"; then
+        ocf_log err "[${db}] cannot list the dump"; rc=1
+    elif ! out=$(run_as_postgres_user "$(mig_side "$sub")" pg_restore --exit-on-error --no-tablespaces -L "$list" "${to[@]}" "$dir/dump" 2>&1); then
+        ocf_log err "[${db}] pg_restore on ${sub}: ${out}"
+        ocf_exit_reason "Schema of ${db} cannot be created on ${sub}: $(grep -m1 'ERROR' <<< "$out")"
+        rc=1
+        # Only what this call has created
+        [ "$created" = "true" ] && mig_sql "$sub" postgres "DROP DATABASE IF EXISTS \"${db}\"" >/dev/null 2>&1
+    fi
+    rm -rf "$dir" "$list"
+    [ $rc -eq 0 ] && ocf_log info "[${db}] Schema copied to ${sub}"
+    return $rc
+}
+
+# Fill the materialized views on cluster $1 (their contents are not mirrored).
+# Views on views: repeated while a round fills at least one more.
+mig_refresh_matviews() {
+    local d mv left next out done_one
+    for d in $DB_LIST; do
+        left=$(mig_sql "$1" "$d" "SELECT c.oid::regclass FROM pg_class c WHERE relkind = 'm' ORDER BY c.oid" 2>/dev/null) || return 1
+        while [ -n "$left" ]; do
+            next=""; done_one=false
+            while IFS= read -r mv; do
+                if out=$(mig_sql "$1" "$d" "REFRESH MATERIALIZED VIEW ${mv}" 2>&1); then done_one=true; else next="${next:+$next$'\n'}${mv}"; fi
+            done <<< "$left"
+            [ "$done_one" = "true" ] || { MIG_REASON="[${d}] cannot fill the materialized view(s) $(paste -sd, <<< "$next") on $1: ${out}"; return 1; }
+            left="$next"
+        done
+    done
+}
+
+# Set all sequences on cluster $2 to the values of cluster $1 (read-only by now)
+mig_copy_sequences() {
+    local d values out
+    for d in $DB_LIST; do
+        values=$(mig_sql "$1" "$d" "SELECT format('SELECT pg_catalog.setval(%L::regclass, %s);', format('%I.%I', schemaname, sequencename), last_value) FROM pg_sequences WHERE last_value IS NOT NULL" 2>&1) || {
+            MIG_REASON="[${d}] cannot read the sequences: ${values}"; return 1; }
+        [ -n "$values" ] || continue
+        out=$(mig_sql_script "$2" "$d" <<< "BEGIN; ${values} COMMIT;") || { MIG_REASON="[${d}] cannot set the sequences on $2: ${out}"; return 1; }
+    done
+}
+
+# State of the mirror of database $3 from cluster $1 to $2. Prints
+# "<slot active: t|f> <KB of WAL not confirmed> <tables not ready> <KB not copied yet> <tables not subscribed or gone>"
+mig_mirror_state() {
+    local pub="$1" sub="$2" db="$3" dir p s names q size=0
+    if [ "$(mig_side "$pub")" = "source" ]; then dir=forward; else dir=reverse; fi
+    p=$(mig_sql "$pub" "$db" "SELECT s.active, (pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) / 1024)::bigint, (SELECT count(*) FROM pg_publication_tables WHERE pubname = 'pgtwin_migrate_${dir}_pub_${db}') FROM pg_replication_slots s WHERE slot_name = 'pgtwin_migrate_${dir}_slot_${db}'" 2>/dev/null)
+    [[ "$p" =~ ^[tf]\|-?[0-9]+\|[0-9]+$ ]] || return 1
+    s=$(mig_sql "$sub" "$db" "SELECT count(*) FILTER (WHERE srsubstate <> 'r'), count(*) FROM pg_subscription_rel JOIN pg_subscription u ON u.oid = srsubid WHERE subname = 'pgtwin_migrate_${dir}_sub_${db}'" 2>/dev/null)
+    [[ "$s" =~ ^[0-9]+\|[0-9]+$ ]] || return 1
+    if [ "${s%|*}" != "0" ]; then
+        # Initial copy not finished (i: not begun, d: copying): size on the publisher
+        names=$(mig_sql "$sub" "$db" "SELECT string_agg(quote_literal(format('%I.%I', nspname, relname)), ',') FROM pg_subscription_rel JOIN pg_subscription u ON u.oid = srsubid JOIN pg_class c ON c.oid = srrelid JOIN pg_namespace n ON n.oid = relnamespace WHERE srsubstate IN ('i', 'd') AND subname = 'pgtwin_migrate_${dir}_sub_${db}'" 2>/dev/null) || return 1
+        if [ -n "$names" ]; then
+            size=$(mig_sql "$pub" "$db" "SELECT coalesce(sum(pg_table_size(to_regclass(x))) / 1024, 0)::bigint FROM unnest(ARRAY[${names}]) x" 2>/dev/null)
+            [[ "$size" =~ ^[0-9]+$ ]] || return 1
+        fi
+    fi
+    IFS='|' read -r -a q <<< "$p"
+    echo "${q[0]} ${q[1]} ${s%|*} ${size} $(( q[2] - ${s#*|} ))"
+}
+
+# Part of every monitor: the mirror from cluster $1 runs, new tables are
+# subscribed, and schema changes are allowed as far as the mirror permits. A
+# mirror that stands still is shown as node attribute pgtwin-mirror-stopped
+# (crm_mon -A); a restart of this resource would not help.
+mig_mirror_check() {
+    local pub="$1" sub dir d st s mode now stopped="" left=0 count_file="${HA_RSCTMP}/pgtwin_migrate_${OCF_RESOURCE_INSTANCE}.stopped" n err out
+    sub=$(mig_other_cluster "$pub")
+    if [ "$(mig_side "$pub")" = "source" ]; then dir=forward; else dir=reverse; fi
+    for d in $DB_LIST; do
+        if ! st=$(mig_mirror_state "$pub" "$sub" "$d"); then stopped="${stopped:+$stopped,}$d"; continue; fi
+        read -r -a s <<< "$st"
+        if [ "${s[4]}" != "0" ]; then
+            out=$(mig_sql "$sub" "$d" "ALTER SUBSCRIPTION pgtwin_migrate_${dir}_sub_${d} REFRESH PUBLICATION" 2>&1) || ocf_log info "[${d}] New tables not subscribed yet: ${out}"
+        fi
+        [ "${s[0]}" = "t" ] || stopped="${stopped:+$stopped,}$d"
+        left=$((left + s[1] + s[3]))
+        [ "${s[2]}" = "0" ] || ocf_log info "[${d}] Initial copy: ${s[2]} table(s) not ready, $((s[3] / 1024)) MB not copied yet"
+        mode=queue; [ "${s[2]}" = "0" ] || mode=copy
+        now=$(mig_sql "$pub" "$d" "SELECT mode FROM pgtwin_migrate.state WHERE id = 1" 2>/dev/null) || now="$mode"
+        [ "$now" = "$mode" ] || mig_ddl_mode "$pub" "$d" "$mode"
+    done
+    ocf_log info "Mirror ${pub} to ${sub}: ${left} KB left to synchronize"
+    n=0
+    if [ -n "$stopped" ]; then n=$(cat "$count_file" 2>/dev/null); [[ "$n" =~ ^[0-9]+$ ]] || n=0; n=$((n + 1)); fi
+    echo "$n" > "$count_file"
+    # A worker restarts after an error or a short interruption: three in a row
+    if [ "$n" -ge 3 ]; then
+        ocf_log err "Mirror ${pub} to ${sub} stands still for: ${stopped}. The reason is in the PostgreSQL log of ${sub}; it goes on by itself once that is solved"
+        attrd_updater -n pgtwin-mirror-stopped -U "$stopped" >/dev/null 2>&1
+    elif [ "$n" -eq 0 ]; then
+        attrd_updater -n pgtwin-mirror-stopped -D >/dev/null 2>&1
+    fi
+}
+
+# KB left to synchronize from cluster $1 to its peer (tables not copied yet and
+# WAL not confirmed); returns 1 if unknown or if the mirror stands still
+mig_mirror_left() {
+    local d st left=0; local -a s
+    for d in $DB_LIST; do
+        st=$(mig_mirror_state "$1" "$(mig_other_cluster "$1")" "$d") || return 1
+        read -r -a s <<< "$st"
+        [ "${s[0]}" = "t" ] && [ "${s[4]}" = "0" ] || return 1
+        left=$((left + s[1] + s[3]))
+    done
+    echo "$left"
+}
+
+# Set up the mirror of one database.
+# Usage: setup_database_replication <db> <forward|reverse> <full|cutover>
+#   full:    copy schema and data
+#   cutover: both sides hold the same; publication and subscription only
+setup_database_replication() {
+    local db="$1" direction="$2" how="$3" pub sub out names
+    if [ "$direction" = "forward" ]; then pub="$OCF_RESKEY_source_cluster"; else pub="$OCF_RESKEY_target_cluster"; fi
+    sub=$(mig_other_cluster "$pub")
+    names="pgtwin_migrate_${direction}"
+
+    if [ "$how" = "full" ] && ! check_subscription_exists "$(mig_side "$sub")" "$(mig_replication_vip "$sub")" "${names}_sub_${db}" "$db"; then
+        if ! out=$(mig_database_valid "$pub" "$db"); then
+            ocf_exit_reason "Database cannot be migrated: ${out//$'\n'/; }"
+            return 1
+        fi
+        # Left over from versions before 2.3.0
+        mig_sql_script "$pub" "$db" <<< "DROP EVENT TRIGGER IF EXISTS replicate_ddl_to_target_trigger; DROP EVENT TRIGGER IF EXISTS replicate_ddl_to_source_trigger;" >/dev/null
+        mig_ddl_install "$pub" "$db" || return 1
+        if ! { mig_copy_schema "$pub" "$sub" "$db" && mig_ddl_install "$sub" "$db"; }; then
+            mig_ddl_remove "$pub" "$db"
+            return 1
+        fi
+    fi
+    setup_publication "$(mig_side "$pub")" "$(mig_replication_vip "$pub")" "${names}_pub_${db}" "$db" || return 1
+    setup_subscription "$(mig_side "$sub")" "$(mig_replication_vip "$sub")" "${names}_sub_${db}" \
+        "host=$(mig_replication_vip "$pub") port=${OCF_RESKEY_pgport} dbname=${db} user=${OCF_RESKEY_migration_dbuser}" \
+        "${names}_pub_${db}" "${names}_slot_${db}" "$db" "$([ "$how" = "full" ] && echo true || echo false)" || return 1
+    ocf_log info "[${db}] ${direction} mirror set up (${how})"
+}
+
+create_replication_direction() {
+    # Usage: create_replication_direction <forward|reverse> [false]
+    # false: both sides hold the same data (cutover), nothing is copied
+    local db how=full
+    [ "${2:-}" = "false" ] && how=cutover
+    for db in $DB_LIST; do
+        setup_database_replication "$db" "$1" "$how" || { ocf_log err "[${db}] ${1} mirror not set up"; return 1; }
+    done
 }
 
 # Set cluster to read-only or read-write mode
@@ -2395,199 +2209,6 @@ set_cluster_read_only() {
 # ============================================================================
 # MULTI-DATABASE ITERATION HELPERS
 # ============================================================================
-
-init_database_migration() {
-    # Initialize database migration state on first start
-    # Creates baseline database list and per-database state files
-
-    local pghome=$(get_cluster_pghome "source")
-    local baseline_file="${PGTWIN_MIGRATE_STATE_DIR}/migration_databases_baseline"
-
-    ensure_cutover_state_dir || return 1
-
-    # Store baseline on first run
-    if [ ! -f "$baseline_file" ]; then
-        if [ -n "$OCF_RESKEY_databases" ]; then
-            echo "$OCF_RESKEY_databases" > "$baseline_file"
-            ocf_log info "Migration initialized with databases: $OCF_RESKEY_databases"
-        else
-            # Backward compatibility: single database mode
-            echo "$OCF_RESKEY_pgdatabase" > "$baseline_file"
-            ocf_log info "Migration initialized with database: $OCF_RESKEY_pgdatabase (legacy mode)"
-        fi
-
-        # Create state files for each database
-        for db in $DB_LIST; do
-            local state_file="${PGTWIN_MIGRATE_STATE_DIR}/migration_state_${db}"
-            cat > "$state_file" <<EOF
-lag=unknown
-quiesced=false
-reverse_prepared=false
-last_update=$(date +%s)
-EOF
-            ocf_log debug "Created state file for database: $db"
-        done
-    fi
-}
-
-update_database_state() {
-    # Update state file for a specific database
-    # Args: database, lag, quiesced, reverse_prepared
-
-    local database=$1
-    local lag=$2
-    local quiesced=$3
-    local reverse_prepared=$4
-
-    local pghome=$(get_cluster_pghome "source")
-    local state_file="${PGTWIN_MIGRATE_STATE_DIR}/migration_state_${database}"
-    local temp_file="${state_file}.tmp"
-
-    cat > "$temp_file" <<EOF
-lag=$lag
-quiesced=$quiesced
-reverse_prepared=$reverse_prepared
-last_update=$(date +%s)
-EOF
-
-    mv "$temp_file" "$state_file"  # Atomic update
-}
-
-setup_ddl_trigger() {
-    # Create DDL event trigger for schema replication
-    # Usage: setup_ddl_trigger <cluster_type> <source_host> <target_host> <target_name> <read_only_override> <database>
-    # Example: setup_ddl_trigger "source" "pgtwin01" "pgtwin12" "pg18" "false" "postgres"
-    # Creates: replicate_ddl_to_<target_name>() function and trigger
-
-    local cluster_type="$1"
-    local source_host="$2"
-    local target_host="$3"
-    local target_name="$4"  # e.g., "pg17" or "pg18"
-    local read_only_override="$5"
-    local database="${6:-${OCF_RESKEY_pgdatabase}}"  # Database name (default to legacy parameter for backward compat)
-
-    local func_name="replicate_ddl_to_${target_name}"
-    local conn_func_name="get_${target_name}_connection"
-    local trigger_name="${func_name}_trigger"
-
-    ocf_log info "Setting up DDL replication trigger: ${func_name} on ${source_host} for database: ${database}"
-
-    # Create the DDL replication function and trigger
-    if [ "$read_only_override" = "true" ]; then
-        run_as_postgres_user "$cluster_type" psql -h "$source_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" <<EOSQL >/dev/null 2>&1
-SET default_transaction_read_only = off;
-CREATE EXTENSION IF NOT EXISTS dblink;
-
-CREATE OR REPLACE FUNCTION ${conn_func_name}() RETURNS text
-LANGUAGE sql STABLE
-AS \$\$ SELECT 'host=${target_host} port=${OCF_RESKEY_pgport} dbname=postgres user=${OCF_RESKEY_migration_dbuser}'; \$\$;
-
-CREATE OR REPLACE FUNCTION ${func_name}() RETURNS event_trigger
-LANGUAGE plpgsql AS \$\$
-DECLARE
-    ddl_command text;
-    obj record;
-    target_conn text;
-    conn_name text := '${target_name}_ddl_conn';
-BEGIN
-    ddl_command := current_query();
-    IF ddl_command ~* 'migration_control|ddl_audit_log' THEN RETURN; END IF;
-    target_conn := ${conn_func_name}();
-    FOR obj IN SELECT * FROM pg_event_trigger_ddl_commands()
-                WHERE object_type = 'table' AND schema_name = 'public'
-    LOOP
-        BEGIN
-            RAISE NOTICE '→ Replicating DDL to ${target_name}: %', obj.object_identity;
-            -- Create persistent connection
-            PERFORM dblink_connect(conn_name, target_conn);
-            -- Set session to allow writes (superuser override)
-            PERFORM dblink_exec(conn_name, 'SET default_transaction_read_only = off', true);
-            -- Execute DDL command
-            PERFORM dblink_exec(conn_name, ddl_command, true);
-            -- Close connection
-            PERFORM dblink_disconnect(conn_name);
-            RAISE NOTICE '✓ DDL replicated successfully';
-        EXCEPTION WHEN OTHERS THEN
-            -- Ensure connection is closed on error
-            BEGIN
-                PERFORM dblink_disconnect(conn_name);
-            EXCEPTION WHEN OTHERS THEN
-                -- Ignore disconnect errors
-            END;
-            RAISE WARNING '✗ Failed to replicate DDL: %', SQLERRM;
-        END;
-    END LOOP;
-END;
-\$\$;
-
-DROP EVENT TRIGGER IF EXISTS ${trigger_name};
-CREATE EVENT TRIGGER ${trigger_name}
-    ON ddl_command_end
-    WHEN TAG IN ('CREATE TABLE', 'ALTER TABLE', 'DROP TABLE')
-    EXECUTE FUNCTION ${func_name}();
-EOSQL
-    else
-        run_as_postgres_user "$cluster_type" psql -h "$source_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$database" <<EOSQL >/dev/null 2>&1
-CREATE EXTENSION IF NOT EXISTS dblink;
-
-CREATE OR REPLACE FUNCTION ${conn_func_name}() RETURNS text
-LANGUAGE sql STABLE
-AS \$\$ SELECT 'host=${target_host} port=${OCF_RESKEY_pgport} dbname=postgres user=${OCF_RESKEY_migration_dbuser}'; \$\$;
-
-CREATE OR REPLACE FUNCTION ${func_name}() RETURNS event_trigger
-LANGUAGE plpgsql AS \$\$
-DECLARE
-    ddl_command text;
-    obj record;
-    target_conn text;
-    conn_name text := '${target_name}_ddl_conn';
-BEGIN
-    ddl_command := current_query();
-    IF ddl_command ~* 'migration_control|ddl_audit_log' THEN RETURN; END IF;
-    target_conn := ${conn_func_name}();
-    FOR obj IN SELECT * FROM pg_event_trigger_ddl_commands()
-                WHERE object_type = 'table' AND schema_name = 'public'
-    LOOP
-        BEGIN
-            RAISE NOTICE '→ Replicating DDL to ${target_name}: %', obj.object_identity;
-            -- Create persistent connection
-            PERFORM dblink_connect(conn_name, target_conn);
-            -- Set session to allow writes (superuser override)
-            PERFORM dblink_exec(conn_name, 'SET default_transaction_read_only = off', true);
-            -- Execute DDL command
-            PERFORM dblink_exec(conn_name, ddl_command, true);
-            -- Close connection
-            PERFORM dblink_disconnect(conn_name);
-            RAISE NOTICE '✓ DDL replicated successfully';
-        EXCEPTION WHEN OTHERS THEN
-            -- Ensure connection is closed on error
-            BEGIN
-                PERFORM dblink_disconnect(conn_name);
-            EXCEPTION WHEN OTHERS THEN
-                -- Ignore disconnect errors
-            END;
-            RAISE WARNING '✗ Failed to replicate DDL: %', SQLERRM;
-        END;
-    END LOOP;
-END;
-\$\$;
-
-DROP EVENT TRIGGER IF EXISTS ${trigger_name};
-CREATE EVENT TRIGGER ${trigger_name}
-    ON ddl_command_end
-    WHEN TAG IN ('CREATE TABLE', 'ALTER TABLE', 'DROP TABLE')
-    EXECUTE FUNCTION ${func_name}();
-EOSQL
-    fi
-
-    if [ $? -ne 0 ]; then
-        ocf_log err "Failed to setup DDL trigger: ${func_name}"
-        return 1
-    fi
-
-    ocf_log info "✓ DDL trigger setup complete: ${func_name}"
-    return 0
-}
 
 # ============================================================================
 # END OF REUSABLE FUNCTIONS
@@ -2814,6 +2435,8 @@ mig_cutover_switch() {
         mig_cib_set migration-last-cutover "$(date -Iseconds)" && \
         mig_cib_set migration-state "" && \
         mig_cib_set migration-cutover "" || return 1
+    local d
+    for d in $DB_LIST; do mig_ddl_mode "$to" "$d" queue; done
     mig_log "CUTOVER COMPLETE: ${to} is production"
     ocf_log info "Cutover complete: ${to} is production"
     return 0
@@ -2822,7 +2445,7 @@ mig_cutover_switch() {
 # Phase "prepare": everything up to the point where the address can move
 mig_cutover_prepare() {
     local from="$1" to="$2" old_direction="$3" new_direction="$4"
-    local d out ended target_lsn state now end first_db="${DB_LIST%% *}"
+    local d out ended target_lsn state now end left
     local from_side from_host
     from_side=$(mig_side "$from"); from_host=$(mig_replication_vip "$from")
 
@@ -2832,6 +2455,10 @@ mig_cutover_prepare() {
     for d in $DB_LIST; do
         out=$(mig_sql "$to" "$d" "SELECT pg_create_logical_replication_slot('pgtwin_migrate_${new_direction}_slot_${d}', 'pgoutput') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'pgtwin_migrate_${new_direction}_slot_${d}')" 2>&1) || {
             MIG_REASON="cannot create the ${new_direction} slot of ${d}: ${out}"; return 1; }
+    done
+
+    for d in $DB_LIST; do
+        mig_ddl_mode "$from" "$d" block || { MIG_REASON="[${d}] a schema change on ${from} is still running"; return 1; }
     done
 
     mig_log "Step 1: ${from} read-only"
@@ -2855,12 +2482,23 @@ mig_cutover_prepare() {
         if state=$(direction_slot_state "$old_direction" "$target_lsn"); then
             set -- $state
             [ "$1" = "$2" ] || { MIG_REASON="only ${2} of ${1} ${old_direction} slots exist: the mirror is incomplete"; return 1; }
-            [ "$4" = "0" ] && break
+            if [ "$4" = "0" ]; then
+                # Tables that were still being copied: with the writes stopped,
+                # what is left only gets smaller
+                left=0
+                for d in $DB_LIST; do
+                    state=$(mig_mirror_state "$from" "$to" "$d") && set -- $state && [ "$3" = "0" ] && [ "$5" = "0" ] || left=1
+                done
+                [ "$left" = "0" ] && break
+            fi
         fi
         [ $SECONDS -lt $end ] || { MIG_REASON="the ${old_direction} mirror did not confirm ${target_lsn} within 60 s"; return 1; }
         sleep 0.5
     done
-    mig_log "OK: all slots confirmed ${target_lsn}"
+    mig_log "OK: all slots confirmed ${target_lsn}, all tables complete"
+
+    mig_log "Step 2b: sequences"
+    mig_copy_sequences "$from" "$to" || return 1
 
     mig_log "Step 3: deleting the ${old_direction} direction"
     delete_replication_direction "$old_direction"
@@ -2869,6 +2507,12 @@ mig_cutover_prepare() {
     MIG_USE_PRESLOT=true
     create_replication_direction "$new_direction" "false" || { MIG_USE_PRESLOT=false; MIG_REASON="cannot create the ${new_direction} direction"; return 1; }
     MIG_USE_PRESLOT=false
+
+    # Both sides hold the same: every table is subscribed and none is copied
+    for d in $DB_LIST; do
+        state=$(mig_mirror_state "$to" "$from" "$d") && set -- $state && [ "$3" = "0" ] && [ "$5" = "0" ] || {
+            MIG_REASON="[${d}] the ${new_direction} subscription would copy tables or misses some (${state:-unknown})"; return 1; }
+    done
 
     # Nobody writes on the new production yet: its current position is where the
     # new direction has to begin. What lies before is the old direction's apply.
@@ -2921,13 +2565,16 @@ pgtwin_migrate_cutover_job() {
     esac
 
     # Nothing is changed up to the record
-    reason=""
+    reason=""; MIG_REASON=""
     if ! mig_sanity_checks >/dev/null 2>&1; then
         reason="the checks failed (crm_resource -r ${OCF_RESOURCE_INSTANCE} --validate shows why)"
     elif ! mig_production_ip_valid "$from"; then
         reason="the production address is not at ${from}, or the addresses cannot be read"
     elif ! validate_cluster_stability "$to"; then
-        reason="${to} is not stable, or the mirror is behind or incomplete"
+        reason="${to} is not stable, or too much is left to synchronize (lag_threshold ${OCF_RESKEY_lag_threshold} KB)"
+    else
+        mig_log "Step 0a: materialized views on ${to}"
+        mig_refresh_matviews "$to" || reason="$MIG_REASON"
     fi
     if [ -n "$reason" ]; then
         mig_log "ERROR: ${reason}; nothing changed"
@@ -2937,7 +2584,6 @@ pgtwin_migrate_cutover_job() {
     fi
 
     mig_cib_set migration-cutover "${from}:${to}:prepare" || return 1
-    MIG_REASON=""
     if ! mig_cutover_prepare "$from" "$to" "$old_direction" "$new_direction"; then
         mig_cutover_rollback "$from" "$to" "$old_direction" "$new_direction" "$MIG_REASON"
         return 1
@@ -3015,53 +2661,6 @@ mig_cutover_check() {
     ocf_log info "Cutover requested: ${current} to ${OCF_RESKEY_production_cluster}"
     mig_start_job
     return 0
-}
-
-reconcile_migration_state() {
-    # Reconcile migration state after completion (idempotency/self-healing)
-    # Ensures reverse DDL trigger exists even if migration was completed with older version
-    # Safe to run multiple times - detects and fixes missing components
-
-    ocf_log info "Reconciling migration state (verifying reverse DDL trigger)..."
-
-    # Discover target cluster primary
-    local target_primary=$(discover_cluster_node "$OCF_RESKEY_target_cluster" "Promoted" 2>/dev/null)
-    if [ -z "$target_primary" ]; then
-        ocf_log warn "Cannot discover target cluster primary - skipping reconciliation"
-        return 0  # Non-fatal: migration is complete, just can't verify
-    fi
-
-    # Discover source cluster primary (needed for DDL trigger connection)
-    local source_primary=$(discover_cluster_node "$OCF_RESKEY_source_cluster" "Promoted" 2>/dev/null)
-    if [ -z "$source_primary" ]; then
-        ocf_log warn "Cannot discover source cluster primary - skipping DDL trigger check"
-        return 0  # Non-fatal
-    fi
-
-    # Check if reverse DDL trigger exists on target
-    local trigger_count=$(run_as_postgres_user "target" psql -h "$target_primary" -p "$OCF_RESKEY_pgport" \
-        -U "$OCF_RESKEY_migration_dbuser" -d "$OCF_RESKEY_pgdatabase" -Atc \
-        "SELECT COUNT(*) FROM pg_event_trigger WHERE evtname = 'replicate_ddl_to_source_trigger';" 2>/dev/null)
-
-    if [ "$trigger_count" = "1" ]; then
-        ocf_log info "✓ Reverse DDL trigger exists (state consistent)"
-        return 0
-    elif [ "$trigger_count" = "0" ]; then
-        ocf_log warn "⚠ Reverse DDL trigger missing (migration completed with older version)"
-        ocf_log info "Auto-healing: Creating reverse DDL trigger now..."
-
-        if setup_ddl_trigger "target" "$target_primary" "$source_primary" "source" "false"; then
-            ocf_log info "✓ Reverse DDL trigger created (state reconciled)"
-            ocf_log info "  Future CREATE TABLE on target will auto-create on source"
-        else
-            ocf_log warn "Failed to create reverse DDL trigger - manual setup may be required"
-            ocf_log warn "  See: FEATURE_REVERSE_DDL_REPLICATION_v1.0.4.md for manual steps"
-        fi
-    else
-        ocf_log warn "Unexpected trigger count: $trigger_count (expected 0 or 1)"
-    fi
-
-    return 0  # Always succeed - reconciliation failures are non-fatal
 }
 
 pgtwin_migrate_start() {
@@ -3168,9 +2767,6 @@ pgtwin_migrate_start() {
             ocf_log info "Reverse replication: ${OCF_RESKEY_target_cluster} → ${OCF_RESKEY_source_cluster} (active)"
             ocf_log info ""
 
-            # v1.0.6: Reconcile state (idempotency/self-healing)
-            reconcile_migration_state
-
             # Ensure replication slots exist (recovery from cluster failover/restart)
             local source_node=$(discover_cluster_node "$OCF_RESKEY_source_cluster" "Promoted")
             if [ -n "$source_node" ] && [ -n "$target_node" ]; then
@@ -3237,8 +2833,15 @@ pgtwin_migrate_start() {
 
     ocf_log info "No existing $active_direction replication detected, proceeding with setup"
 
-    # Initialize database migration (creates baseline and state files)
-    init_database_migration
+    # Everything that would fail later, for all databases, before any change
+    local db problems="" found
+    for db in $DB_LIST; do
+        found=$(mig_database_valid "$([ "$active_direction" = "forward" ] && echo "$OCF_RESKEY_source_cluster" || echo "$OCF_RESKEY_target_cluster")" "$db") || problems="${problems}${problems:+; }${found//$'\n'/; }"
+    done
+    if [ -n "$problems" ]; then
+        ocf_exit_reason "Cannot be migrated as it is: ${problems}"
+        return $OCF_ERR_CONFIGURED
+    fi
 
     ocf_log info "=========================================="
     ocf_log info "Setting up $active_direction replication for ${DB_COUNT} database(s)"
@@ -3305,26 +2908,6 @@ pgtwin_migrate_start() {
     fi
 
     ocf_log info "✓ $active_direction replication configured for all ${DB_COUNT} database(s)"
-
-    # Step 6: Wait a moment for subscriptions to initialize
-    sleep 2
-
-    # Step 7: Verify replication is working for ALL databases
-    ocf_log info "Verifying subscription states (${DB_COUNT} databases)"
-    for db in $DB_LIST; do
-        local sub_name="pgtwin_migrate_${active_direction}_sub_${db}"
-        local sub_state=$(get_subscription_state "$sub_cluster" "$sub_node" "$sub_name" "$db")
-        if [ -z "$sub_state" ]; then
-            ocf_log warn "Could not verify subscription state for database: $db"
-        else
-            local state=$(echo "$sub_state" | cut -d'|' -f2)
-            ocf_log info "Database $db subscription state: ${state}"
-
-            if [ "$state" != "streaming" ] && [ "$state" != "catchup" ]; then
-                ocf_log warn "Subscription for database $db is not in streaming/catchup state: ${state}"
-            fi
-        fi
-    done
 
     # Step 8: Set CIB state and production cluster
     local state_value
@@ -3447,101 +3030,8 @@ pgtwin_migrate_monitor() {
         fi
     fi
 
-    # Step 2: Check publications and subscriptions for ALL databases
-    local source_primary=""
-    if [ "$OCF_RESKEY_source_node_role" = "Unpromoted" ]; then
-        source_primary=$(discover_cluster_node "$OCF_RESKEY_source_cluster" "Promoted")
-    else
-        source_primary="$source_node"
-    fi
-
-    local max_lag=0
-    local db_count_found=0
-
-    for db in $DB_LIST; do
-        local pub_name="pgtwin_migrate_forward_pub_${db}"
-        local sub_name="pgtwin_migrate_forward_sub_${db}"
-
-        ((db_count_found++))
-
-        # Monitor subscription state and lag (non-fatal - just report status)
-        local sub_state=$(get_subscription_state "target" "$target_node" "$sub_name" "$db")
-        if [ -z "$sub_state" ]; then
-            ocf_log debug "Could not get subscription state for database: $db (may still be initializing)"
-            continue
-        fi
-
-        local state=$(echo "$sub_state" | cut -d'|' -f2)
-        local lag_bytes=$(echo "$sub_state" | cut -d'|' -f3)
-
-        ocf_log debug "Database $db: subscription=${sub_name}, state=${state}, lag=${lag_bytes} bytes"
-
-        # Log subscription state for monitoring (non-fatal)
-        if [ "$state" != "streaming" ] && [ "$state" != "catchup" ]; then
-            ocf_log info "Database $db: Subscription state: ${state} (waiting for streaming)"
-        fi
-
-        # Track maximum lag
-        if [ "$lag_bytes" -gt "$max_lag" ]; then
-            max_lag=$lag_bytes
-        fi
-
-        # Update per-database state file
-        update_database_state "$db" "$lag_bytes" "false" "false"
-    done
-
-    # Log aggregate lag if significant
-    if [ "$max_lag" -gt "$OCF_RESKEY_lag_threshold" ]; then
-        ocf_log info "Maximum replication lag across ${DB_COUNT} database(s): ${max_lag} bytes (threshold: ${OCF_RESKEY_lag_threshold})"
-    fi
-
-    # Auto-sync subscription for new tables (every 2 minutes)
-    # Only run on the target node itself (where subscription exists)
-    local current_node=$(crm_node -n)
-
-    ocf_log debug "Auto-sync check: current_node=$current_node, target_node=$target_node"
-
-    if [ "$current_node" = "$target_node" ]; then
-        # We're running on the target node - execute refresh locally
-        local state_dir="${HA_RSCTMP}"
-        local counter_file="${state_dir}/pgtwin_migrate_${OCF_RESOURCE_INSTANCE}_counter"
-        local counter=0
-
-        # Read current counter
-        if [ -f "$counter_file" ]; then
-            counter=$(cat "$counter_file" 2>/dev/null || echo "0")
-        fi
-
-        # Increment counter
-        counter=$((counter + 1))
-        echo "$counter" > "$counter_file"
-
-        # Refresh subscriptions every 12 monitor cycles (120 seconds with 10s interval)
-        if [ $((counter % 12)) -eq 0 ]; then
-            ocf_log info "Running subscription auto-sync for ${DB_COUNT} database(s) locally (cycle $counter on $current_node)"
-
-            # Execute subscription refresh sequence LOCALLY for ALL databases (no SSH needed!)
-            for db in $DB_LIST; do
-                local sub_name="pgtwin_migrate_forward_sub_${db}"
-
-                ocf_log debug "Auto-sync database: $db (subscription: $sub_name)"
-
-                su - postgres -c "psql -d $db -c 'ALTER SUBSCRIPTION ${sub_name} DISABLE'" >/dev/null 2>&1
-                sleep 1
-                su - postgres -c "psql -d $db -c 'ALTER SUBSCRIPTION ${sub_name} ENABLE'" >/dev/null 2>&1
-                sleep 1
-                su - postgres -c "psql -d $db -c 'ALTER SUBSCRIPTION ${sub_name} REFRESH PUBLICATION WITH (copy_data = true)'" >/dev/null 2>&1
-            done
-
-            if [ $? -eq 0 ]; then
-                ocf_log info "Subscription auto-sync completed for all ${DB_COUNT} database(s) on $current_node"
-            else
-                ocf_log warn "Subscription auto-sync failed (non-critical)"
-            fi
-        fi
-    else
-        ocf_log debug "Monitor running on $current_node (target is $target_node), skipping auto-sync"
-    fi
+    # Step 2: the mirror itself
+    mig_mirror_check "$(get_current_production_cluster)"
 
     # v2.0: Check for databases without replication (every 10th cycle)
     # This handles: new databases created after migration started, missed databases, restarts
@@ -3573,48 +3063,15 @@ pgtwin_migrate_monitor() {
         if [ -n "$dbs_without_replication" ]; then
             ocf_log info "Database(s) without $check_direction replication: $dbs_without_replication"
 
-            # Determine pub/sub nodes
-            local pub_node sub_node
-            if [ "$check_direction" = "forward" ]; then
-                pub_node=$(discover_cluster_node "$OCF_RESKEY_source_cluster" "Promoted")
-                sub_node=$(discover_cluster_node "$OCF_RESKEY_target_cluster" "Promoted")
-            else
-                pub_node=$(discover_cluster_node "$OCF_RESKEY_target_cluster" "Promoted")
-                sub_node=$(discover_cluster_node "$OCF_RESKEY_source_cluster" "Promoted")
-            fi
-
-            if [ -n "$pub_node" ] && [ -n "$sub_node" ]; then
-                # Check slot availability for new databases
-                local new_db_count=$(echo "$dbs_without_replication" | wc -w)
-                if check_replication_slot_availability_v2 "$prod_type" "$new_db_count"; then
-                    # Setup replication for each database without replication
-                    # setup_database_replication creates the DB on subscriber if needed
-                    for db in $dbs_without_replication; do
-                        ocf_log info "Setting up $check_direction replication for database: $db"
-                        # A new database: its data exists only on production,
-                        # copy it in either direction (before: reverse used
-                        # copy_data=false and the rows never arrived)
-                        if setup_database_replication "$db" "$check_direction" "$pub_node" "$sub_node" "false" "false" "false" "true"; then
-                            # Setup DDL trigger for the database
-                            if [ "$check_direction" = "forward" ]; then
-                                setup_ddl_trigger "source" "$pub_node" "$sub_node" "target" "false" "$db"
-                            else
-                                setup_ddl_trigger "target" "$pub_node" "$sub_node" "source" "false" "$db"
-                            fi
-                            ocf_log info "✓ Replication setup complete for database: $db"
-                        else
-                            ocf_log err "Failed to setup replication for database: $db"
-                        fi
-                    done
-                fi
-            else
-                ocf_log warn "Cannot setup replication: cluster nodes not available"
+            if check_replication_slot_availability_v2 "$prod_type" "$(echo "$dbs_without_replication" | wc -w)"; then
+                for db in $dbs_without_replication; do
+                    setup_database_replication "$db" "$check_direction" full || ocf_log err "[${db}] New database, but no mirror for it (see above)"
+                done
             fi
         fi
     fi
 
     # Everything looks good
-    ocf_log debug "Replication is running: max_lag=${max_lag} bytes"
     return $OCF_SUCCESS
 }
 
