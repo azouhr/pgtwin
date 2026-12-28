@@ -53,7 +53,7 @@ agent_version() { printf '#!/bin/sh\n#\n# Version: %s\n' "$1" > "$OCF_ROOT/resou
 OCF_RESKEY_source_cluster=postgres-clone; OCF_RESKEY_target_cluster=pg18-clone
 good() {
     NL17="pg1 pg2"; NL18="pg3 pg4"; AGENT18=pgtwin; RUN18="pg3 pg4"; VOTES=4; POLICY=ignore
-    CONS="postgres-clone@pg3 postgres-clone@pg4 pg18-clone@pg1 pg18-clone@pg2"; agent_version 1.8.4
+    CONS="postgres-clone@pg3 postgres-clone@pg4 pg18-clone@pg1 pg18-clone@pg2"; agent_version 1.8.9
     OCF_RESKEY_target_cluster=pg18-clone; rm -f "$STORE/reason" "$STORE/log"
 }
 fail=0
@@ -74,7 +74,7 @@ good; OCF_RESKEY_target_cluster=postgres-clone; mig_sanity_checks; check "source
 good; OCF_RESKEY_target_cluster=nosuch-clone; mig_sanity_checks; check "unknown clone -> refused" 6 $?
 good; NL17="pg1.lab.example pg2.lab.example"; mig_sanity_checks; check "FQDN node_list -> passes" 0 $?
 
-good; agent_version 1.8.3; mig_sanity_checks; check "pgtwin 1.8.3 -> refused" 6 $?
+good; agent_version 1.8.8; mig_sanity_checks; check "pgtwin 1.8.8 -> refused" 6 $?
 good; agent_version 1.8.10; mig_sanity_checks; check "pgtwin 1.8.10 -> passes (version sort)" 0 $?
 good; agent_version 1.9.0; mig_sanity_checks; check "pgtwin 1.9.0 -> passes" 0 $?
 good; rm -f "$OCF_ROOT/resource.d/heartbeat/pgtwin"; mig_sanity_checks; check "pgtwin missing -> refused" 6 $?

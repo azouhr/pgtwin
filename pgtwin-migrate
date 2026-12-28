@@ -1129,7 +1129,7 @@ mig_pgtwin_version_valid() {
         return 1
     fi
     if [ "$(printf '%s\n%s\n' "$PGTWIN_MIN_VERSION" "$ver" | sort -V | head -1)" != "$PGTWIN_MIN_VERSION" ]; then
-        ocf_exit_reason "pgtwin ${ver} on this node is older than ${PGTWIN_MIN_VERSION}: with more than two nodes it can pick a node of the other cluster as its peer. Update pgtwin on all nodes first"
+        ocf_exit_reason "pgtwin ${ver} on this node is older than ${PGTWIN_MIN_VERSION}: it can take a node of the other cluster for its own. Update pgtwin on all nodes first"
         return 1
     fi
     return 0
