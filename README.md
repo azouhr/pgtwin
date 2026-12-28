@@ -33,7 +33,7 @@
 pgtwin-migrate enables **zero-downtime PostgreSQL migrations** using logical replication between two parallel clusters. While tested in development, it should be:
 - ✅ Tested thoroughly in non-production environments first
 - ✅ Used with caution in production
-- ⚠️ Experimental (pgtwin-migrate 2.3.0); the package moves to 2.x once pgtwin-migrate is considered stable
+- ⚠️ Experimental (pgtwin-migrate 2.4.0); the package moves to 2.x once pgtwin-migrate is considered stable
 
 ### Use Cases
 
@@ -512,6 +512,7 @@ sudo crm configure primitive postgres-db pgtwin \
 
 | Version | Date | Changes |
 |---------|------|---------|
+| **1.8.9** | 2026-12-28 | A returning node could be rebuilt from the wrong cluster after a pgtwin-migrate cutover; logical subscribers were taken for standbys; `synchronous_standby_names` never `'*'`; shorter planned moves with subscribers; pgtwin-migrate 2.4.0 (experimental): whole schema, sequences, schema changes during the migration, cutover that survives a crash, mirror that survives a failover ([release notes](releasenotes/RELEASE_v1.8.9.md)) |
 | **1.8.8** | 2026-12-27 | Security: the PostgreSQL user could run commands as root (`.pgpass`, state files); `fence_pgtwin` no longer confirms a node it could not ask; data loss fixed: a standby could be promoted with old data after only its cluster had been restarted; the survivor is promoted again when a fenced primary stays away (dmkif); planned switchover about 8 s instead of 30 s (dmkif, PR #22); a former primary keeps what it acknowledged alone after a split brain (`preserve_diverged`, dmkif, PR #23); monitor needs about 40 % less CPU |
 | **1.8.7** | 2026-12-08 | Security: root no longer follows symbolic links in directories of the PostgreSQL user (state files, `.pgpass` copy, PGDATA ownership, backup cleanup; any of them gave that user root); pgtwin-migrate 2.1.2: state files and cutover logs in root-only `/var/lib/pgtwin-migrate` (the cutover state file was sourced by root); container mode works again: commands run in the container via `nsenter`, Podman only, `pg_major_version` required, bare-metal nodes no longer affected by the library (dmkif, PR #21) ([release notes](releasenotes/RELEASE_v1.8.7.md)) |
 | **1.8.6** | 2026-12-08 | Security hardening: pgtwin no longer loads its container library from `/tmp` (root code execution by any local user if the library was missing; reported by dmkif); temp files only in a private directory per agent run instead of guessable names in `/tmp`; pgtwin-migrate 2.1.1: SQL with `read_only_override` now runs (postgres could not read the root-owned temp file) ([release notes](releasenotes/RELEASE_v1.8.6.md)) |

@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # PostgreSQL OCF RA with advanced replication slot management
-# Version: 1.8.8
+# Version: 1.8.9
 # Release Date: 2026-11-11
 #
 # Description:  Manages PostgreSQL as an OCF HA resource with
@@ -438,7 +438,7 @@ meta_data() {
 	cat <<END
 <?xml version="1.0"?>
 <!DOCTYPE resource-agent SYSTEM "ra-api-1.dtd">
-<resource-agent name="pgtwin" version="1.8.8">
+<resource-agent name="pgtwin" version="1.8.9">
 <version>1.6.9</version>
 
 <longdesc lang="en">
@@ -742,6 +742,8 @@ isolation_action=demote takes effect.
 <longdesc lang="en">
 Virtual IP address of the cluster (optional).
 If specified, used to dynamically discover the current promoted node during demote operations.
+The answer counts only if a node of this cluster is behind the address (after a cutover with
+pgtwin-migrate it belongs to the other cluster).
 If not specified, falls back to using node_list for promoted node discovery.
 </longdesc>
 <shortdesc lang="en">Virtual IP address</shortdesc>

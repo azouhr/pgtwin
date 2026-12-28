@@ -1,5 +1,51 @@
 ## [Unreleased]
 
+## [1.8.9] - 2026-12-28
+
+Release notes: `releasenotes/RELEASE_v1.8.9.md`.
+
+### Fixed (pgtwin)
+- **A returning node could be rebuilt from the wrong cluster.** The primary was looked up through the `vip` parameter,
+  whoever answered there. After a cutover with pgtwin-migrate this address belongs to the other pair: a returning node
+  tried pg_rewind and pg_basebackup from it, and only the check of the major version stopped that. The answer now counts
+  only if a node of `node_list` is behind the address. Test: `test/test-discover-primary.sh`.
+- **Subscribers of logical replication were taken for standbys.** With one connected, commits kept waiting for a standby
+  that Pacemaker had already stopped, until it was back.
+- **`synchronous_standby_names` is never set to `'*'` any more.** Two places were left: the notification after the start
+  of a standby (for some seconds) and a standby streaming under an unexpected name. With `'*'` a logical subscriber,
+  `pg_receivewal` or `pg_basebackup` could confirm commits instead of the standby. Now the name is set; `FIRST`/`ANY`
+  of the administrator is kept in the notification as well.
+- **A planned move with logical subscribers took 30 s longer**: the stop waited (`wal_sender_timeout`) for subscribers that
+  could no longer answer because their address had moved. Such connections are ended after 3 s; their slots keep the
+  position.
+- **Taking the standby out of service blocked writes** while it wrote its changed pages (lab, slow disk: 10 to 30 s). A
+  checkpoint before every regular stop does that while replication still runs; in the same test then no interruption
+  above 1.2 s.
+- `primary_conninfo` contains `dbname=postgres`, needed for copying slots to the standby (no effect otherwise).
+
+### pgtwin-migrate 2.4.0 (experimental)
+- **The mirror survives a failover of either pair** (PostgreSQL 17 or later on both sides). Before, a crash or planned move of
+  the production pair lost it, and it had to be set up from scratch. The slots are copied to the standby, and no change
+  is confirmed before the standby of the receiving pair has it. While much is left to synchronize, the mirror runs at full
+  speed instead. The property `migration-failover` says whether both pairs are ready.
+- A failover while one was not ready is detected and reported (README, "Mirror lost"); no silent gap.
+- Without a standby the mirror goes on; a connection that hangs after a crash is noticed within seconds.
+- Finalizing works from any state, also with a failed resource; a failed setup is undone.
+- The start checks the number of workers (`max_logical_replication_workers`, `max_worker_processes`).
+- `pgtwin-migrate-setup`: start and stop timeouts of 300 and 120 s.
+- Lab (PG17 and PG18, four writers; no acknowledged row missing, schema and data identical in each):
+
+  | Test | Writes interrupted |
+  |---|---|
+  | production primary reset (PG17 / PG18) | 18.0 s / 28.7 s |
+  | production primary reset, migration resource on the same node | 27.5 s |
+  | receiving primary reset | not |
+  | production pair moved to its standby (PG17 / PG18) | 12.0 s / 13.7 s |
+  | receiving pair moved | not |
+  | cutover to PG18 / back | 6.1 s / 4.9 s |
+
+  Tests: `test/test-migrate-cutover.sh`.
+
 ### pgtwin-migrate 2.3.0 (experimental)
 Stop a mirror of an older version (`finalize_replication=true`) and set it up again; it cannot be taken over.
 - **The target got only part of the schema**: indexes other than primary keys, views, functions, triggers, types,

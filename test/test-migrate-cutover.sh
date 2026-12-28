@@ -9,7 +9,8 @@ command -v xmllint >/dev/null 2>&1 || { echo "SKIP: xmllint not installed"; exit
 extract() { awk -v name="$1" '$0 ~ "^"name"\\(\\) \\{" { p=1 } p { print } p && /}$/ && (/^}/ || $0 ~ "^"name) { p=0 }' "$AGENT"; }
 for f in mig_cib_attr mig_cib_set mig_side mig_vip_resource mig_other_cluster mig_production_ip_valid \
          mig_set_production_vip mig_cutover_check get_current_production_cluster \
-         mig_mirror_state mig_mirror_left mig_tables_ready; do
+         mig_mirror_state mig_mirror_left mig_tables_ready \
+         mig_failover_check mig_failover_record mig_mirror_lost mig_publisher_safe mig_subscriber_safe; do
     code=$(extract $f); [ -n "$code" ] || { echo "FAIL: $f not found in agent"; exit 1; }
     eval "$code"
 done
@@ -79,5 +80,44 @@ echo "f|5|0|0" > "$S/pub.d2"; is "slot not in use: unknown" "$(left)" rc1
 echo "" > "$S/pub.d2"; is "slot missing: unknown" "$(left)" rc1
 touch "$S/pub_down"; is "publisher away: unknown" "$(left)" rc1; rm "$S/pub_down"
 touch "$S/sub_down"; is "subscriber away: unknown" "$(left)" rc1
+
+# Failover of either pair: c17 publishes (primary a, standby b), c18 receives (x, y)
+discover_cluster_node() { cat "$S/node.$1.$2" 2>/dev/null; }
+mig_slot_settings() { :; }; mig_standby_slot() { echo ha_slot; }; mig_slot_filter() { echo true; }
+mig_standby_gate() { echo "gate=$3" >> "$S/did"; }; mig_apply_sync() { echo "sync=$2" >> "$S/did"; }
+mig_node_sql() { cat > /dev/null; [ -e "$S/sql.$2" ] && cat "$S/sql.$2"; }
+real_pub=$(declare -f mig_publisher_safe); real_sub=$(declare -f mig_subscriber_safe)
+mig_publisher_safe() { cat "$S/psafe"; }; mig_subscriber_safe() { cat "$S/ssafe"; }
+mig_sql() { echo "$3" >> "$S/did"; }
+pair() { reset; echo "$1" > "$S/node.c17.Promoted"; echo "$2" > "$S/node.c18.Promoted"; echo yes > "$S/psafe"; echo yes > "$S/ssafe"; [ -z "$3" ] || echo "$3" > "$S/a.migration-failover"; }
+rec() { mig_failover_check c17; echo "$?:$(get a.migration-failover):$(get a.migration-mirror-incomplete)"; }
+pair a x ""; is "first check: recorded" "$(rec)" "0:c17 a yes x yes:"
+echo unknown > "$S/psafe"; is "no answer: the last known state stays" "$(rec)" "0:c17 a yes x yes:"
+echo "no standby" > "$S/psafe"; is "no standby: a failover would lose the mirror" "$(rec)" "0:c17 a no x yes:"
+pair b x "c17 a yes x yes"; is "publisher failed over, was ready" "$(rec)" "0:c17 b yes x yes:"
+pair b x "c17 a yes x yes"; echo unknown > "$S/psafe"; is "after a failover not ready until checked" "$(rec)" "0:c17 b no x yes:"
+pair b x "c17 a no x yes"; is "publisher failed over, not ready: lost" "$(rec)" "1:c17 a no x yes:failover"
+is "the mirror is stopped" "$(grep -c "forward_sub_.*DISABLE" "$S/did")" 2
+is "and stays lost" "$(rec)" "1:c17 a no x yes:failover"
+pair a y "c17 a yes x no"; is "receiver failed over while catching up: lost" "$(rec)" "1:c17 a yes x no:failover"
+pair a y "c17 a yes x yes"; is "receiver failed over, was ready" "$(rec)" "0:c17 a yes y yes:"
+pair "" x "c17 a yes x yes"; is "in the middle of a failover: nothing decided" "$(rec)" "0:c17 a yes x yes:"
+pair a x "c18 x no a no"; is "record of the other direction does not count" "$(rec)" "0:c17 a yes x yes:"
+eval "$real_pub"; eval "$real_sub"
+pub() { mig_publisher_safe c17 a "$1"; echo "$(get did)"; }
+pair a x "c17 a yes x yes"; echo "18|ha_slot|t|2|0" > "$S/sql.a"; echo 2 > "$S/sql.b"; is "publisher ready" "$(pub b)" yes
+echo 1 > "$S/sql.b"; is "a slot is missing on the standby" "$(pub b)" "1 of 2 slots copied to the standby"
+rm "$S/sql.b"; is "standby does not answer" "$(pub b)" unknown
+echo "18|ha_slot|t|2|1" > "$S/sql.a"; is "subscriber ahead of the standby" "$(pub b)" "the subscriber is ahead of the standby"
+echo "18||t|2|0" > "$S/sql.a"; is "gate is set first" "$(pub b | tr '\n' ' ')" "standby is being included gate=ha_slot "
+rm "$S/did"; echo "18|ha_slot|f|2|0" > "$S/sql.a"; is "standby gone: gate lifted" "$(pub "" | tr '\n' ' ')" "no standby gate= "
+is "and recorded as unsafe" "$(get a.migration-failover)" "c17 a no x yes"
+echo "16||t|2|0" > "$S/sql.a"; is "PostgreSQL 16" "$(pub b | head -1)" "PostgreSQL 16 has no failover slots (17 or later)"
+OCF_RESKEY_lag_threshold=1024; subs() { rm -f "$S/did"; mig_subscriber_safe c18 x c17 a; echo "$(get did)"; }
+pair a x "c17 a yes x yes"; echo "t|0" > "$S/sql.x"; echo 10 > "$S/sql.a"; is "receiver ready" "$(subs)" yes
+echo 5000 > "$S/sql.a"; is "much left: full speed" "$(subs | tr '\n' ' ')" "catching up at full speed, 5000 KB left sync=off "
+is "and recorded as unsafe first" "$(get a.migration-failover)" "c17 a yes x no"
+echo "t|2" > "$S/sql.x"; echo 10 > "$S/sql.a"; is "caught up: confirmed by the standby again" "$(subs | tail -1)" "sync=on"
+echo "f|0" > "$S/sql.x"; is "no synchronous standby" "$(subs)" "no synchronous standby"
 
 echo "passed: $pass, failed: $fail"; [ $fail -eq 0 ]

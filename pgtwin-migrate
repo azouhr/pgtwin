@@ -1031,7 +1031,7 @@ check_replication_slot_availability_v2() {
 # mirror because of a configuration problem.
 #######################################################################
 
-PGTWIN_MIN_VERSION="1.8.4"
+PGTWIN_MIN_VERSION="1.8.9"
 
 mig_short_name() { echo "${1%%.*}"; }
 

@@ -2,7 +2,7 @@
 
 **A Pacemaker OCF agent that orchestrates PostgreSQL cluster migrations via logical replication (major version upgrades, vendor migrations, hosting provider changes, etc.)**
 
-> **WARNING**: pgtwin-migrate v2.3.0 is EXPERIMENTAL. Test thoroughly before production use. The package moves to
+> **WARNING**: pgtwin-migrate v2.4.0 is EXPERIMENTAL. Test thoroughly before production use. The package moves to
 > 2.x once pgtwin-migrate is considered stable.
 
 ## Overview
@@ -24,6 +24,7 @@ pgtwin-migrate enables **PostgreSQL migrations with a short cutover window** by 
 - ✅ **Dynamic database discovery** - Databases discovered at runtime, no explicit list needed (v2.0)
 - ✅ **New database auto-setup** - New databases detected and replicated automatically (v2.0)
 - ✅ **Schema changes during the migration** - carried over through the mirror, in order with the data
+- ✅ **Survives a failover** - of either pair, without setting the mirror up again (v2.4, PostgreSQL 17 or later)
 - ✅ **Direction-aware** - Correctly handles both forward and reverse directions (v2.0)
 - ✅ **Self-healing** - Automatically reconciles missing components
 
@@ -103,6 +104,30 @@ an error for the client, is what cannot be repeated reliably:
 Tools that create partitions in functions (pg_partman) have to be paused, or create them in advance. To change
 something on one side only: `SET pgtwin_migrate.allow_ddl = on` in that session.
 
+**Failover of a pair** (crash or planned move) does not interrupt the migration when both sides run PostgreSQL 17 or
+later. The replication slots are copied to the standby of the publishing pair, changes leave the publisher only when
+its standby has them, and the receiving pair confirms them only when its own standby has them. Whether both pairs are
+ready for a failover is in the cluster property `migration-failover`:
+
+```bash
+crm_attribute -G -n migration-failover -q
+# <publishing cluster> <its primary> <ready> <receiving primary> <ready>
+# postgres-clone pg1 yes pg4 yes
+```
+
+"no" is normal, with the reason in the log ("A failover of ... would now lose the mirror"):
+
+- while more than `lag_threshold` KB are left (initial copy, bulk load): the mirror then runs at full speed without
+  waiting for the standby of the receiving pair
+- for about 10 to 30 s after a start, a cutover, a failover or the return of a standby
+- while a standby is missing: the mirror goes on without it
+
+A failover during "no" may have lost changes for the mirror. It is then stopped and reported, see
+[Mirror lost](#mirror-lost). Production and its data are not affected in any of these cases.
+
+For this the agent sets `sync_replication_slots` and `hot_standby_feedback` on all four nodes and
+`synchronized_standby_slots` on the publishing primary. Finalizing takes the settings back.
+
 ### 3. Cutover Phase (Automated)
 
 **Triggered by:** Changing the `production_cluster` parameter
@@ -113,7 +138,7 @@ crm_resource --resource migration-forward \
   --parameter-value postgres-clone-18
 ```
 
-**What the agent does (v2.3.0):**
+**What the agent does:**
 
 0. Waits until the new production cluster is stable and no more than `lag_threshold` KB are left to synchronize (up to
    `stability_timeout`; a table that is still being copied counts with its size), fills the materialized views, creates
@@ -162,6 +187,14 @@ crm_resource --resource migration-forward \
 # Stop resource (triggers cleanup)
 crm resource stop migration-forward
 ```
+
+This works from any state, also when the resource has failed or is stopped: then start it with
+`finalize_replication=true`; it removes everything and does nothing afterwards.
+
+**Afterwards, check the `vip` parameter of both pgtwin resources.** The cutover has exchanged the two addresses. pgtwin
+(1.8.9 or later) ignores the address when no node of its own cluster is behind it and finds the primary through
+`node_list`; set `vip` to the address the cluster has now. Older versions tried to rebuild a returning node from the
+other cluster.
 
 ## Installation
 
@@ -217,8 +250,8 @@ crm configure primitive migration-forward ocf:heartbeat:pgtwin-migrate \
         source_pgpassfile="/var/lib/pgsql/.pgpass" \
         target_pgpassfile="/var/lib/pgsql/.pgpass" \
         migration_dbuser="pgmigrate" \
-    op start timeout=120s \
-    op stop timeout=60s \
+    op start timeout=300s \
+    op stop timeout=120s \
     op monitor interval=30s timeout=60s \
     meta \
         target-role=Stopped \
@@ -333,7 +366,8 @@ ssh root@<source-primary> "sudo -u postgres psql -c \
 | `migration_dbuser` | `pgmigrate` | Migration user for logical replication. Authenticates via `.pgpass` - there is no `migration_dbpassword` parameter. |
 | `pgport` | `5432` | PostgreSQL port |
 | `source_node_role` | `Promoted` | Source node to use: "Promoted" or "Unpromoted" |
-| `finalize_replication` | `false` | When true, stop cleans up all replication infrastructure |
+| `finalize_replication` | `false` | When true, stop (or start) cleans up all replication infrastructure |
+| `lag_threshold` | `1024` | KB left to synchronize up to which a cutover starts and the mirror is kept ready for a failover |
 | `stability_timeout` | `300` | Seconds to wait for cluster stability before cutover |
 
 ### v2.0 Parameter Changes
@@ -348,9 +382,10 @@ ssh root@<source-primary> "sudo -u postgres psql -c \
 
 ## Version History
 
-- **v2.3.0** (unreleased) - whole schema copied, sequences, schema changes carried over through the mirror, checks before
+- **v2.4.0** (pgtwin 1.8.9) - the mirror survives a failover of either pair (PostgreSQL 17+), finalize from any state
+- **v2.3.0** (pgtwin 1.8.9) - whole schema copied, sequences, schema changes carried over through the mirror, checks before
   the start, shorter cutover
-- **v2.2.0** (unreleased) - cutover state in the CIB, interrupted cutovers are completed or rolled back
+- **v2.2.0** (pgtwin 1.8.9) - cutover state in the CIB, interrupted cutovers are completed or rolled back
 - **v2.1.0** (2026-11-16, pgtwin 1.8.4) - **EXPERIMENTAL**, review requested
   - Cutover: no acknowledged commit lost (read-only that works, sync check on the publisher's slots, no copy
     for a direction created by a cutover, slots checked before the VIP swap); write window about 11 s
@@ -455,7 +490,11 @@ wal_level = logical
 max_replication_slots = 10
 max_wal_senders = 10
 max_logical_replication_workers = 10
+max_worker_processes = 20
 ```
+
+Each database needs one logical replication worker on the receiving side, further subscriptions and the copying of
+tables need more. The start refuses if there are too few and names the numbers.
 
 `wal_level` needs a restart. Restart node by node: the standby first, then the old primary, so the standby
 takes over in between. Do not use `crm resource restart` of the clone, which stops production:
@@ -498,6 +537,10 @@ host  all  pgmigrate  <node and VIP network>  scram-sha-256
 
 The target nodes also need their own `replicator` lines for pgtwin's physical replication (see QUICKSTART.md).
 
+For the copying of slots, each standby also connects to the database `postgres` of its primary as `replicator` (the
+same access pg_rewind needs): `host postgres replicator <network> scram-sha-256` in `pg_hba.conf`, and `*` or
+`postgres` besides `replication` as database in `.pgpass`.
+
 ### 4. Replication VIPs
 
 `source_replication_vip` and `target_replication_vip` are IP addresses that always point to the primary of their
@@ -534,6 +577,28 @@ crm status
 # Check for existing publications (v2.0 checks these)
 ssh root@<source-primary> "sudo -u postgres psql -c \
   \"SELECT pubname FROM pg_publication WHERE pubname LIKE 'pgtwin_migrate_%';\""
+```
+
+### Mirror lost
+
+"The mirror ... is incomplete and has to be set up again": a pair failed over while its standby was not ready for it
+(property `migration-mirror-incomplete`). Production goes on normally. The other side may lack changes, so it is filled
+again from scratch:
+
+```bash
+# 1. Remove what is left of the mirror
+crm_resource -r migration-forward -p finalize_replication -v true
+crm resource cleanup migration-forward
+crm resource start migration-forward      # removes everything, then does nothing
+crm resource stop migration-forward
+
+# 2. On the primary that is NOT production: drop the migrated databases (check twice where you are)
+crm_attribute -G -n migration-production-cluster -q
+sudo -u postgres psql -c 'DROP DATABASE <database>'      # empty the database postgres instead of dropping it
+
+# 3. Set it up again
+crm_resource -r migration-forward -p finalize_replication -v false
+crm resource start migration-forward
 ```
 
 ### Cutover fails
@@ -591,13 +656,11 @@ ssh root@<production-primary> "sudo -u postgres psql -d <database> -c \
 ssh root@<other-primary> "grep -A3 ERROR /var/lib/pgsql/data/log/postgresql-*.log | tail"
 ```
 
-## Known Limitations (v2.3)
+## Known Limitations (v2.4)
 
-- **Failover of the publishing pair loses the mirror.** Logical slots exist only on the primary; after a failover
-  the new primary has none. pgtwin-migrate reports "Mirror incomplete" instead of recreating the slot (which
-  would hide a gap). Resync: stop the resource, empty the replicated tables (or drop the database) on the
-  non-production side, start again. Failover slots (PostgreSQL 17+) are planned. The `postgres` database
-  should be emptied, not dropped.
+- **A failover loses the mirror** if one side runs PostgreSQL 16 or older, during the initial copy or while the mirror
+  catches up, and for some seconds after a start or cutover (`migration-failover` says "no"). It is detected and
+  reported: [Mirror lost](#mirror-lost).
 - **Roles are not copied.** The start names the missing ones. Create them on the target, for example from
   `pg_dumpall --roles-only` on the source (only those roles: the others, such as `replicator`, exist with their own
   passwords).
@@ -612,7 +675,7 @@ ssh root@<other-primary> "grep -A3 ERROR /var/lib/pgsql/data/log/postgresql-*.lo
 
 1. Complete any in-progress migrations
 2. Stop and delete old migration resource
-3. Deploy pgtwin-migrate v2.3
+3. Deploy pgtwin-migrate v2.4
 4. Use pgtwin-migrate-setup to generate new configuration
 5. Test with non-production data first
 
@@ -631,4 +694,4 @@ For issues and questions:
 
 ---
 
-**pgtwin-migrate v2.3.0 (EXPERIMENTAL) - Pacemaker OCF agent for PostgreSQL cluster migrations via logical replication**
+**pgtwin-migrate v2.4.0 (EXPERIMENTAL) - Pacemaker OCF agent for PostgreSQL cluster migrations via logical replication**

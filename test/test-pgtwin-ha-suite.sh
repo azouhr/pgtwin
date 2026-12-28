@@ -473,7 +473,7 @@ wait_for_cluster_stable() {
     log_debug "Waiting for cluster to stabilize..."
 
     while [ $count -lt $max_wait ]; do
-        if ssh ${SSH_USER}@${NODE1} "crm status 2>/dev/null" | grep -q "2 nodes configured"; then
+        if ssh ${SSH_USER}@${NODE1} "crm status 2>/dev/null" | grep -qE "[0-9]+ nodes configured"; then
             sleep 2
             log_debug "Cluster stable after $count seconds"
             return 0
