@@ -559,7 +559,11 @@ the container runs as root, data and configuration stay on the host. The contain
 - a bind mount of the **parent directory** of PGDATA (usually `/var/lib/pgsql` with `.pgpass`) at the same
   path, and of `/run/postgresql` (socket for local clients on the host);
 - `--network host`, `--init`, `--entrypoint tail` (the image's entrypoint script is not run),
-  `--image-volume ignore`, `--no-healthcheck`, `--security-opt label=disable` (no SELinux relabelling of PGDATA).
+  `--image-volume ignore`, `--no-healthcheck`, `--security-opt label=disable` (no SELinux relabelling of PGDATA);
+- `--ipc host` (shared memory as on bare metal; with the 64 MB of a container larger parallel queries fail) and
+  `--pids-limit -1` (no limit of 2048 processes).
+
+At a reboot systemd stops the container only after Pacemaker, so that PostgreSQL is handed over first.
 
 The create arguments and the image ID are stored as a hash in the label `pgtwin.spec`. When they change (new
 pgtwin, changed parameters, image pulled again), the agent creates the container again the next time it starts
@@ -569,8 +573,9 @@ PostgreSQL. A running PostgreSQL is never moved.
 - Podman (Docker is not supported: `--passwd-entry` and `--image-volume` are Podman options) and `nsenter`
   (util-linux).
 - `pg_major_version` is required: it must match the data directory and the image (checked at start).
-- The image must contain every extension your databases use (e.g. `dblink`, `pg_stat_statements` from
-  `-contrib` packages).
+- The image must contain every extension your databases use. The openSUSE image contains **none** of the `-contrib`
+  package (`pgcrypto`, `pg_stat_statements`, `postgres_fdw`, ...), see "Extensions" below.
+- The collation version of the image must match that of the data (see "Switching an existing database" below).
 - Pull the image in advance (`podman pull <image>`). A pull during the start counts against the start timeout.
   With an image from a private registry or a pinned digest, tag it locally and set `container_image`.
 
@@ -610,13 +615,38 @@ sudo install -m 0644 pgtwin-container-lib.sh /usr/lib/ocf/lib/heartbeat/pgtwin-c
 sudo podman pull registry.opensuse.org/opensuse/postgres:17   # default when container_image is not set
 ```
 
+**Extensions**: build an image that has them, on every node or in your registry, and set `container_image`:
+
+```bash
+sudo podman build -t localhost/postgres:18-contrib - <<'EOF'
+FROM registry.opensuse.org/opensuse/postgres:18
+USER root
+RUN zypper -n install --no-recommends postgresql18-contrib && zypper clean -a
+EOF
+# container_image="localhost/postgres:18-contrib"
+```
+
+**Switching an existing database** from bare metal: compare first. Every extension in use must be in the image, and the
+two collation versions must be equal (otherwise indexes on text have to be rebuilt, see `REFRESH COLLATION VERSION`):
+
+```bash
+sudo -u postgres psql -d <database> -c 'SELECT extname FROM pg_extension'
+sudo -u postgres psql -c 'SELECT datname, datcollversion FROM pg_database'      # glibc of the data
+sudo podman run --rm --entrypoint ldd <image> --version | head -1               # glibc of the image
+```
+
+**Updating PostgreSQL** (minor release): pull or build the new image on both nodes, nothing happens yet. Then take the
+standby out and in (`crm node standby <standby>`, `crm node online <standby>`), wait until it streams, and move the
+primary to it (`crm resource move`, then `crm resource clear`). Each start takes the new image.
+
 **Notes**:
 - Change `container_mode` only while the resource is stopped. The agent refuses to start a second postmaster
   on a PGDATA that is in use.
 - PostgreSQL writes its log on the host (PGDATA). `log_destination=syslog` from inside the container does
   not reach the host's journal.
-- Each command the agent sends costs about 20 ms more than on bare metal; container start and creation
-  are part of the start operation.
+- Speed (lab, 2026-12): the same as bare metal. Monitor 0.35 s (bare metal 0.3 to 0.5 s), planned move 7.3 s (7.2 s),
+  crash of the primary 31 s (30 s), reboot of the primary 6.2 s.
+- pgtwin-migrate runs `psql` and `pg_dump` on the host: install the client package (`postgresql18`) there.
 - **Upgrading from pgtwin 1.6.5 to 1.8.5 container mode on SELinux hosts**: these versions mounted PGDATA
   with `:Z`, which relabels it to `container_file_t`. Bare-metal PostgreSQL then fails with
   "Permission denied". Restore the labels with `restorecon -RF /var/lib/pgsql` (`-F`: the type is

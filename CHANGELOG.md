@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Fixed (container mode)
+- **A reboot of the primary was an outage until the node was back.** systemd killed the container at the same moment it
+  asked Pacemaker to stop: PostgreSQL died without a clean shutdown, and the standby, which cannot know whether it has
+  everything, was not promoted. The container is now stopped after Pacemaker (lab: 6.2 s without writes).
+- **Larger parallel queries failed** with "could not resize shared memory segment": the container had 64 MB of shared
+  memory. It now uses that of the host, as on bare metal. PostgreSQL also recognizes again that a server from outside
+  the container still runs on the same data directory.
+- No limit of 2048 processes in the container any more.
+- Existing containers get the new settings with the next stop and start of PostgreSQL.
+
+### Fixed
+- Called by hand (`crm_resource --force-check`, `ocf-tester`) the agent did not find `.pgpass` and waited for a password.
+
 ## [1.8.9] - 2026-12-28
 
 Release notes: `releasenotes/RELEASE_v1.8.9.md`.

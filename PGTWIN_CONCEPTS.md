@@ -297,7 +297,8 @@ Traditional (bare-metal):              Container mode:
   PostgreSQL user, with a clean environment (`LC_MESSAGES=C`, `PGDATA`, `HOME`). The agent logic is the same
   for both modes. Sourcing the library in bare-metal mode changes nothing.
 - The container is a shell around the image's binaries: `--init`, `--entrypoint tail`, no image entrypoint,
-  VOLUME or healthcheck, `--network host`.
+  VOLUME or healthcheck, network and shared memory of the host.
+- At a reboot of the node the container's systemd scope is stopped after Pacemaker.
 
 **Container lifecycle:**
 ```bash
