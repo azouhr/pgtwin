@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # pgtwin-migrate - OCF Resource Agent for PostgreSQL Migration/Upgrade
-# Version: 2.3.0
+# Version: 2.4.0
 # Release Date: 2026-01-19
 # Status: EXPERIMENTAL - Not for production use without thorough testing
 #
@@ -150,7 +150,7 @@ pgtwin_migrate_meta_data() {
     cat <<END
 <?xml version="1.0"?>
 <!DOCTYPE resource-agent SYSTEM "ra-api-1.dtd">
-<resource-agent name="pgtwin-migrate" version="2.3.0">
+<resource-agent name="pgtwin-migrate" version="2.4.0">
 <version>1.0</version>
 
 <longdesc lang="en">
@@ -849,19 +849,15 @@ delete_replication_direction() {
     ocf_log info "Deleting $direction replication infrastructure for $DB_COUNT database(s)"
 
     # Determine which cluster has publications vs subscriptions
-    local pub_host pub_passfile sub_host sub_passfile
+    local pub_host pub_passfile
     if [ "$direction" = "forward" ]; then
         # Forward: publications on source, subscriptions on target
         pub_host="$OCF_RESKEY_source_replication_vip"
         pub_passfile="$OCF_RESKEY_source_pgpassfile"
-        sub_host="$OCF_RESKEY_target_replication_vip"
-        sub_passfile="$OCF_RESKEY_target_pgpassfile"
     else
         # Reverse: publications on target, subscriptions on source
         pub_host="$OCF_RESKEY_target_replication_vip"
         pub_passfile="$OCF_RESKEY_target_pgpassfile"
-        sub_host="$OCF_RESKEY_source_replication_vip"
-        sub_passfile="$OCF_RESKEY_source_pgpassfile"
     fi
 
     # Get database list
@@ -872,10 +868,11 @@ delete_replication_direction() {
         local sub_name="pgtwin_migrate_${direction}_sub_${db}"
 
         # Drop subscription first (this also drops the replication slot)
-        ocf_log debug "Dropping subscription $sub_name on $sub_host (database: $db)"
-        PGPASSFILE="$sub_passfile" psql -h "$sub_host" -p "$OCF_RESKEY_pgport" \
-            -U "$OCF_RESKEY_migration_dbuser" -d "$db" \
-            -c "DROP SUBSCRIPTION IF EXISTS ${sub_name};" >/dev/null 2>&1
+        ocf_log debug "Dropping subscription $sub_name (database: $db)"
+        mig_drop_subscription "$([ "$direction" = "forward" ] && echo "$OCF_RESKEY_target_cluster" || echo "$OCF_RESKEY_source_cluster")" "$db" "$sub_name" || \
+            ocf_log warn "[${db}] Subscription ${sub_name} not removed"
+        PGPASSFILE="$pub_passfile" psql -X -h "$pub_host" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$db" -qAt \
+            -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'pgtwin_migrate_${direction}_slot_${db}' AND NOT active" >/dev/null 2>&1
 
         # Drop publication
         ocf_log debug "Dropping publication $pub_name on $pub_host (database: $db)"
@@ -930,6 +927,7 @@ finalize_all_replication() {
         mig_ddl_remove "$OCF_RESKEY_source_cluster" "$db"
         mig_ddl_remove "$OCF_RESKEY_target_cluster" "$db"
     done
+    mig_failover_cleanup
     # Exemption from the read-only setting, see mig_stop_writes
     for db in "$OCF_RESKEY_source_cluster" "$OCF_RESKEY_target_cluster"; do
         mig_sql_script "$db" postgres <<< "ALTER ROLE \"${OCF_RESKEY_migration_dbuser}\" RESET default_transaction_read_only;" >/dev/null || \
@@ -1616,7 +1614,7 @@ ensure_replication_slots() {
                     local sub_side_missing
                     if [ "$direction" = "forward" ]; then sub_side_missing="$OCF_RESKEY_target_cluster"; else sub_side_missing="$OCF_RESKEY_source_cluster"; fi
                     ocf_log err "Publication pgtwin_migrate_${direction}_pub_${db} exists but subscription ${sub_name} is missing on ${sub_side_missing}: the ${direction} mirror of database ${db} is not running"
-                    ocf_log err "Resync: stop this resource, drop database ${db} on ${sub_side_missing} (the non-production side), start the resource again - it copies the database anew"
+                    ocf_log err "The mirror has to be set up again: README, Mirror lost"
                     failed=$((failed + 1))
                     missing_slots="${missing_slots} ${sub_name}"
                     continue
@@ -1640,7 +1638,7 @@ ensure_replication_slots() {
             local sub_side
             if [ "$direction" = "forward" ]; then sub_side="$OCF_RESKEY_target_cluster"; else sub_side="$OCF_RESKEY_source_cluster"; fi
             ocf_log err "${direction^} replication slot ${slot_name} is missing while subscription ${sub_name} exists: the mirror of database ${db} is incomplete (changes since the slot was lost are not on ${sub_side})"
-            ocf_log err "Resync: stop this resource, drop database ${db} on ${sub_side} (the non-production side), start the resource again - it copies the database anew"
+            ocf_log err "The mirror has to be set up again: README, Mirror lost"
             failed=$((failed + 1))
             missing_slots="${missing_slots} ${slot_name}"
         fi
@@ -1682,13 +1680,30 @@ setup_publication() {
         ocf_log err "[${4}] Cannot create publication ${3}: ${out}"; return 1; }
 }
 
+# Connection of a subscription to cluster $1, database $2. A worker that connects
+# while the publisher dies would wait for an answer for about two hours (Linux
+# default for keepalives; PostgreSQL has no timeout there).
+mig_conninfo() {
+    echo "host=$(mig_replication_vip "$1") port=${OCF_RESKEY_pgport} dbname=${2} user=${OCF_RESKEY_migration_dbuser} keepalives_idle=5 keepalives_interval=3 keepalives_count=3 tcp_user_timeout=15000"
+}
+
+# Option for CREATE SUBSCRIPTION on side $1, if both servers know failover slots
+mig_failover_option() {
+    local c v
+    for c in "$OCF_RESKEY_source_cluster" "$OCF_RESKEY_target_cluster"; do
+        v=$(mig_sql "$c" postgres "SHOW server_version_num" 2>/dev/null)
+        [ "${v:-0}" -ge 170000 ] || return 0
+    done
+    echo ", failover = true"
+}
+
 setup_subscription() {
     # Usage: setup_subscription <source|target> <host> <subscription> <conninfo> <publication> <slot> <database> <copy_data: true|false>
     local out
     case "$8" in true|false) ;; *) ocf_log err "setup_subscription: copy_data must be true or false, not '$8'"; return 1 ;; esac
     check_subscription_exists "$1" "$2" "$3" "$7" && return 0
     out=$(run_as_postgres_user "$1" psql -X -h "$2" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$7" -qAt \
-        -c "CREATE SUBSCRIPTION ${3} CONNECTION '${4}' PUBLICATION ${5} WITH (create_slot = true, slot_name = '${6}', copy_data = ${8})" 2>&1) || {
+        -c "CREATE SUBSCRIPTION ${3} CONNECTION '${4}' PUBLICATION ${5} WITH (create_slot = true, synchronous_commit = on$(mig_failover_option "$1"), slot_name = '${6}', copy_data = ${8})" 2>&1) || {
         ocf_log err "[${7}] Cannot create subscription ${3}: ${out}"; return 1; }
 }
 
@@ -1893,6 +1908,18 @@ mig_ddl_remove() {
     mig_sql_script "$1" "$2" <<< "DROP SCHEMA IF EXISTS pgtwin_migrate CASCADE;" >/dev/null || ocf_log warn "[$2] Cannot remove schema pgtwin_migrate on $1"
 }
 
+# Enough workers on cluster $1 for the mirror? Without a free one no table is
+# copied, and nothing reports it. Both clusters: the cutover turns the mirror.
+mig_workers_valid() {
+    local st need; local -a s
+    st=$(mig_sql "$1" postgres "SELECT current_setting('max_logical_replication_workers'), current_setting('max_worker_processes'), (SELECT count(*) FROM pg_subscription WHERE subenabled AND subname !~ '^pgtwin_migrate_(forward|reverse)_sub_(${DB_LIST// /|})\$')" 2>&1) || { echo "[$1] cannot be checked: $st"; return 1; }
+    IFS='|' read -r -a s <<< "$st"
+    need=$((DB_COUNT + s[2] + 1))
+    [ "${s[0]}" -ge "$need" ] && [ "${s[1]}" -gt "$need" ] && return 0
+    echo "[$1] too few workers: ${DB_COUNT} database(s), ${s[2]} other subscription(s) and the copying of tables need max_logical_replication_workers >= ${need} (now ${s[0]}, better $((need + 3))) and max_worker_processes >= $((need + 1)) (now ${s[1]}, better $((need + 8))); both need a restart"
+    return 1
+}
+
 # Checks of database $2 on its publisher $1. Prints what cannot be migrated,
 # one line each; returns 1 if there is something or the check fails.
 mig_database_valid() {
@@ -1932,6 +1959,7 @@ mig_database_valid() {
 # it does not exist. An existing database must be empty.
 mig_copy_schema() {
     local pub="$1" sub="$2" db="$3" exists count dir list rc=0 out created=false
+    MIG_DB_CREATED=false
     local -a from to
     exists=$(mig_sql "$sub" postgres "SELECT count(*) FROM pg_database WHERE datname = '${db}'" 2>/dev/null)
     case "$exists" in
@@ -1962,7 +1990,7 @@ mig_copy_schema() {
         [ "$created" = "true" ] && mig_sql "$sub" postgres "DROP DATABASE IF EXISTS \"${db}\"" >/dev/null 2>&1
     fi
     rm -rf "$dir" "$list"
-    [ $rc -eq 0 ] && ocf_log info "[${db}] Schema copied to ${sub}"
+    [ $rc -eq 0 ] && { MIG_DB_CREATED=$created; ocf_log info "[${db}] Schema copied to ${sub}"; }
     return $rc
 }
 
@@ -2063,6 +2091,16 @@ mig_mirror_left() {
     echo "$left"
 }
 
+# Undo a setup that failed, so that the next attempt starts clean.
+# Usage: mig_setup_undo <publisher> <subscriber> <db> <name prefix>
+mig_setup_undo() {
+    mig_sql "$1" "$3" "DROP PUBLICATION IF EXISTS ${4}_pub_${3}" >/dev/null 2>&1
+    mig_ddl_remove "$1" "$3"
+    # Only a database that this attempt has created
+    [ "${MIG_DB_CREATED:-false}" != "true" ] || mig_sql "$2" postgres "DROP DATABASE IF EXISTS \"${3}\"" >/dev/null 2>&1
+    MIG_DB_CREATED=false
+}
+
 # Set up the mirror of one database.
 # Usage: setup_database_replication <db> <forward|reverse> <full|cutover>
 #   full:    copy schema and data
@@ -2081,15 +2119,22 @@ setup_database_replication() {
         # Left over from versions before 2.3.0
         mig_sql_script "$pub" "$db" <<< "DROP EVENT TRIGGER IF EXISTS replicate_ddl_to_target_trigger; DROP EVENT TRIGGER IF EXISTS replicate_ddl_to_source_trigger;" >/dev/null
         mig_ddl_install "$pub" "$db" || return 1
+        # No subscription, so nobody uses a slot of this name (left over after a
+        # failover or a failed attempt); an active one is not touched
+        mig_sql "$pub" "$db" "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${names}_slot_${db}' AND NOT active" >/dev/null 2>&1
+        MIG_DB_CREATED=false
         if ! { mig_copy_schema "$pub" "$sub" "$db" && mig_ddl_install "$sub" "$db"; }; then
-            mig_ddl_remove "$pub" "$db"
+            mig_setup_undo "$pub" "$sub" "$db" "$names"
             return 1
         fi
     fi
     setup_publication "$(mig_side "$pub")" "$(mig_replication_vip "$pub")" "${names}_pub_${db}" "$db" || return 1
     setup_subscription "$(mig_side "$sub")" "$(mig_replication_vip "$sub")" "${names}_sub_${db}" \
-        "host=$(mig_replication_vip "$pub") port=${OCF_RESKEY_pgport} dbname=${db} user=${OCF_RESKEY_migration_dbuser}" \
-        "${names}_pub_${db}" "${names}_slot_${db}" "$db" "$([ "$how" = "full" ] && echo true || echo false)" || return 1
+        "$(mig_conninfo "$pub" "$db")" \
+        "${names}_pub_${db}" "${names}_slot_${db}" "$db" "$([ "$how" = "full" ] && echo true || echo false)" || {
+        [ "$how" != "full" ] || mig_setup_undo "$pub" "$sub" "$db" "$names"
+        return 1
+    }
     ocf_log info "[${db}] ${direction} mirror set up (${how})"
 }
 
@@ -2359,6 +2404,7 @@ mig_cutover_rollback() {
         mig_log "ERROR: ${from} is still read-only; the next monitor tries again"
         return 1
     fi
+    mig_cib_set migration-failover ""
     mig_cib_set migration-cutover-failed "$to" && mig_cib_set migration-cutover "" || return 1
     mig_log "Rolled back. To try again: set production_cluster=${from}, wait for one monitor, then set ${to}"
     ocf_log err "Cutover rolled back. To try again: set production_cluster=${from}, wait for one monitor run, then set it to ${to}"
@@ -2393,6 +2439,221 @@ mig_cutover_switch() {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# Failover within a pair while the mirror runs (2.4.0, PostgreSQL 17+)
+#
+# Publishing pair: the logical slots are copied to the standby, and changes are
+# sent to the other cluster only when the standby has them
+# (synchronized_standby_slots). Otherwise the subscriber could be ahead of the
+# new primary, and what that writes next would be taken for known.
+# Receiving pair: a change is confirmed only when its standby has it
+# (synchronous_commit of the subscription, synchronous replication).
+#
+# Whether both hold is recorded with every monitor, together with the primaries
+# (property migration-failover). A failover at another time may have lost
+# changes: the mirror is then stopped and reported, never silently continued.
+# ---------------------------------------------------------------------------
+
+# SQL from stdin in database postgres on node $2 of cluster $1
+mig_node_sql() {
+    PGPASSFILE="$(mig_passfile "$1")" PGCONNECT_TIMEOUT=3 psql -X -h "$2" -p "$OCF_RESKEY_pgport" \
+        -U "$OCF_RESKEY_migration_dbuser" -d postgres -qAt -v ON_ERROR_STOP=1 -f - 2>/dev/null
+}
+
+# Physical slot of the standby of cluster $1 (parameter slot_name of pgtwin)
+mig_standby_slot() {
+    local s; s=$(mig_primitive_param "$(mig_clone_primitive "$1")" slot_name); echo "${s:-ha_slot}"
+}
+
+# Condition for the slots of the mirror that cluster $1 publishes, tables that
+# are still being copied included
+mig_slot_filter() {
+    local dir; if [ "$(mig_side "$1")" = "source" ]; then dir=forward; else dir=reverse; fi
+    echo "slot_type = 'logical' AND database IN ($(printf "'%s'," $DB_LIST | sed 's/,$//')) AND (slot_name LIKE 'pgtwin\\_migrate\\_${dir}\\_slot\\_%' OR slot_name ~ '^pg_[0-9]+_sync_[0-9]+_[0-9]+\$')"
+}
+
+# Settings on node $2 of cluster $1 for copying the slots. They are lost when
+# pgtwin sets the node up as a standby again, so this runs with every monitor.
+mig_slot_settings() {
+    mig_node_sql "$1" "$2" <<'EOF'
+SELECT format('ALTER SYSTEM SET %I = on', name) FROM pg_settings
+ WHERE name IN ('sync_replication_slots', 'hot_standby_feedback') AND setting = 'off' AND current_setting('server_version_num')::int >= 170000 \gexec
+SELECT 'x' FROM pg_reload_conf() WHERE EXISTS (SELECT 1 FROM pg_file_settings f JOIN pg_settings s USING (name) WHERE name IN ('sync_replication_slots', 'hot_standby_feedback') AND f.setting = 'on' AND s.setting = 'off');
+EOF
+}
+
+# synchronized_standby_slots on the primary $2 of cluster $1; $3 empty: reset
+mig_standby_gate() {
+    mig_node_sql "$1" "$2" <<EOF >/dev/null
+$([ -n "$3" ] && echo "ALTER SYSTEM SET synchronized_standby_slots = '$3'" || echo "ALTER SYSTEM RESET synchronized_standby_slots");
+SELECT pg_reload_conf();
+EOF
+}
+
+# Can the publishing pair $1 (primary $2, standby $3) fail over? Prints yes or
+# the reason why not, and brings about what is missing. "unknown" if a node does
+# not answer: what was true before stays true, the protection needs no agent.
+# (A primary that has just failed is still "Promoted" in the CIB.)
+mig_publisher_safe() {
+    local c="$1" pri="$2" sby="$3" slot filter main st want have gate
+    slot=$(mig_standby_slot "$c"); filter=$(mig_slot_filter "$c")
+    # A table that is being copied starts again after a failover: only the
+    # slots of the databases count
+    main="${filter} AND slot_name LIKE 'pgtwin%'"
+    st=$(mig_node_sql "$c" "$pri" <<EOF
+SELECT current_setting('server_version_num')::int / 10000, coalesce(current_setting('synchronized_standby_slots', true), ''),
+       coalesce((SELECT active FROM pg_replication_slots WHERE slot_name = '${slot}'), false),
+       (SELECT count(*) FROM pg_replication_slots WHERE ${main}),
+       (SELECT count(*) FROM pg_replication_slots WHERE ${main} AND confirmed_flush_lsn > (SELECT restart_lsn FROM pg_replication_slots WHERE slot_name = '${slot}'));
+EOF
+    ) || { echo unknown; return; }
+    local -a s; IFS='|' read -r -a s <<< "$st"
+    [ "${s[0]:-0}" -ge 17 ] || { echo "PostgreSQL ${s[0]:-?} has no failover slots (17 or later)"; return; }
+    gate="${s[1]}"
+    if [ "${s[2]}" != "t" ] || [ -z "$sby" ]; then
+        # Without a standby the mirror would wait for it forever. Recorded as
+        # unsafe before the setting is taken back
+        echo "no standby"
+        [ "$gate" != "$slot" ] || { mig_failover_record pub no; mig_standby_gate "$c" "$pri" ""; }
+        return
+    fi
+    if [[ ",${gate// /}," != *",${slot},"* ]]; then
+        mig_standby_gate "$c" "$pri" "${gate:+$gate,}$slot"
+        echo "standby is being included"; return
+    fi
+    [ "${s[4]}" = "0" ] || { echo "the subscriber is ahead of the standby"; return; }
+    want="${s[3]}"
+    # Slots of the same name from the time as primary block the copying and
+    # keep WAL; as a standby this node has no use for them
+    have=$(mig_node_sql "$c" "$sby" <<EOF
+SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE ${filter} AND NOT synced AND NOT active AND pg_is_in_recovery() \g /dev/null
+SELECT count(*) FROM pg_replication_slots WHERE ${main} AND synced AND NOT temporary AND invalidation_reason IS NULL;
+EOF
+    ) || { echo unknown; return; }
+    [ "$have" -ge "$want" ] 2>/dev/null && [ "$want" -gt 0 ] || { echo "${have:-0} of ${want} slots copied to the standby"; return; }
+    echo yes
+}
+
+# Can the receiving pair $1 (primary $2) fail over? Prints yes or the reason.
+mig_subscriber_safe() {
+    local st dir
+    if [ "$(mig_side "$1")" = "target" ]; then dir=forward; else dir=reverse; fi
+    st=$(mig_node_sql "$1" "$2" <<EOF
+SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pg_stat_replication WHERE sync_state IN ('sync', 'quorum')) THEN 'no synchronous standby'
+            WHEN EXISTS (SELECT 1 FROM pg_subscription WHERE subname IN ($(printf "'pgtwin_migrate_${dir}_sub_%s'," $DB_LIST | sed 's/,$//')) AND subsynccommit NOT IN ('on', 'remote_apply')) THEN 'subscription does not wait for the standby'
+            ELSE 'yes' END;
+EOF
+    ) || st=unknown
+    echo "$st"
+}
+
+# migration-failover: "<publishing cluster> <its primary> <yes|no> <primary of the receiving pair> <yes|no>"
+# mig_failover_record <pub|sub> no: change one entry
+mig_failover_record() {
+    local rec; local -a r
+    rec=$(mig_cib_attr migration-failover) && [ -n "$rec" ] || return 0
+    read -r -a r <<< "$rec"
+    if [ "$1" = "pub" ]; then r[2]="$2"; else r[4]="$2"; fi
+    [ "${r[*]}" = "$rec" ] || mig_cib_set migration-failover "${r[*]}"
+}
+
+# The mirror from $1 lost changes in a failover: stop and report it
+mig_mirror_lost() {
+    local pub="$1" why="$2" sub d dir
+    sub=$(mig_other_cluster "$pub")
+    if [ "$(mig_side "$pub")" = "source" ]; then dir=forward; else dir=reverse; fi
+    mig_cib_set migration-mirror-incomplete "failover"
+    for d in $DB_LIST; do mig_sql "$sub" "$d" "ALTER SUBSCRIPTION pgtwin_migrate_${dir}_sub_${d} DISABLE" >/dev/null 2>&1; done
+    ocf_log err "${why}. The mirror to ${sub} may lack changes and is stopped; ${pub} (production) is not affected"
+}
+
+# Called by every monitor. Returns 1 if the mirror has to be set up again.
+mig_failover_check() {
+    local pub="$1" sub pp ps sp rec new lost n psafe ssafe; local -a r
+    sub=$(mig_other_cluster "$pub")
+    lost=$(mig_cib_attr migration-mirror-incomplete) || return 0
+    if [ -n "$lost" ]; then
+        ocf_exit_reason "The mirror to ${sub} is incomplete (${lost}) and has to be set up again: README, Mirror lost"
+        return 1
+    fi
+    pp=$(discover_cluster_node "$pub" Promoted 2>/dev/null); sp=$(discover_cluster_node "$sub" Promoted 2>/dev/null)
+    # In the middle of a failover: the record of the time before it counts
+    [ -n "$pp" ] && [ -n "$sp" ] || return 0
+    rec=$(mig_cib_attr migration-failover) || return 0
+    read -r -a r <<< "$rec"
+    if [ "${r[0]:-}" = "$pub" ]; then
+        if [ "${r[1]}" != "$pp" ]; then
+            [ "${r[2]}" = "yes" ] || { mig_mirror_lost "$pub" "${pub} failed over from ${r[1]} to ${pp} while its standby was not ready for it"; return 1; }
+            ocf_log info "${pub} failed over from ${r[1]} to ${pp}: the mirror goes on, its slots were on the standby"
+        fi
+        if [ "${r[3]}" != "$sp" ]; then
+            [ "${r[4]}" = "yes" ] || { mig_mirror_lost "$pub" "${sub} failed over from ${r[3]} to ${sp} while its standby was not ready for it"; return 1; }
+            ocf_log info "${sub} failed over from ${r[3]} to ${sp}: the mirror goes on, its standby had all confirmed changes"
+        fi
+        # From now on the new primaries count, not ready until checked
+        [ "${r[1]} ${r[3]}" = "$pp $sp" ] || mig_cib_set migration-failover "$pub $pp no $sp no" || return 0
+    fi
+    ps=$(discover_cluster_node "$pub" Unpromoted 2>/dev/null)
+    for n in "$pp" "$ps"; do [ -z "$n" ] || mig_slot_settings "$pub" "$n" >/dev/null; done
+    for n in "$sp" "$(discover_cluster_node "$sub" Unpromoted 2>/dev/null)"; do [ -z "$n" ] || mig_slot_settings "$sub" "$n" >/dev/null; done
+    psafe=$(mig_publisher_safe "$pub" "$pp" "$ps"); ssafe=$(mig_subscriber_safe "$sub" "$sp")
+    r=(); read -r -a r <<< "$(mig_cib_attr migration-failover)"
+    if [ "${r[0]:-}" = "$pub" ]; then
+        [ "$psafe" != "unknown" ] || psafe="${r[2]}"
+        [ "$ssafe" != "unknown" ] || ssafe="${r[4]}"
+    fi
+    [ "$psafe" = "yes" ] || ocf_log info "A failover of ${pub} would now lose the mirror: ${psafe}"
+    [ "$ssafe" = "yes" ] || ocf_log info "A failover of ${sub} would now lose the mirror: ${ssafe}"
+    [ "$psafe" = "yes" ] || psafe=no
+    [ "$ssafe" = "yes" ] || ssafe=no
+    new="$pub $pp $psafe $sp $ssafe"
+    [ "$new" = "$(mig_cib_attr migration-failover)" ] || mig_cib_set migration-failover "$new"
+    return 0
+}
+
+# After the slots are gone on the primary: remove their copies on standby $2 of
+# cluster $1. Only the copying itself can do that, so it runs once more, and it
+# must not be switched off before: a copy left over would keep WAL, and be in the
+# way when this node is primary. The worker does it within 30 s, the function at once.
+mig_drop_slot_copies() {
+    local left end=$((SECONDS + 40)) names="slot_name ~ '^(pgtwin_migrate_|pg_[0-9]+_sync_)' AND synced"
+    while :; do
+        left=$(mig_node_sql "$1" "$2" <<< "SELECT count(*) FROM pg_replication_slots WHERE ${names} AND database IN ($(printf "'%s'," $DB_LIST | sed 's/,$//'));") || return 0
+        [ "$left" != "0" ] || return 0
+        [ $SECONDS -lt $end ] || { ocf_log warn "${left} copied slot(s) are left on ${2}: they keep WAL there, drop them when it is primary"; return 1; }
+        mig_node_sql "$1" "$2" <<< "ALTER SYSTEM SET sync_replication_slots = off; SELECT pg_reload_conf();" >/dev/null
+        sleep 1
+        mig_node_sql "$1" "$2" <<< "SELECT pg_sync_replication_slots();" >/dev/null
+    done
+}
+
+# Take the settings back on all nodes that can be reached (finalize)
+mig_failover_cleanup() {
+    local c role n v
+    for c in "$OCF_RESKEY_source_cluster" "$OCF_RESKEY_target_cluster"; do
+        v=$(mig_sql "$c" postgres "SHOW server_version_num" 2>/dev/null)
+        # The standby first: it still needs the primary for the last copying
+        for role in Unpromoted Promoted; do
+            n=$(discover_cluster_node "$c" "$role" 2>/dev/null) && [ -n "$n" ] || continue
+            [ "$role" = "Promoted" ] || [ "${v:-0}" -lt 170000 ] || mig_drop_slot_copies "$c" "$n"
+            mig_node_sql "$c" "$n" <<'EOF' >/dev/null || ocf_log warn "Cannot reset the settings for failover slots on ${n}"
+SELECT format('ALTER SYSTEM RESET %I', name) FROM (SELECT DISTINCT name FROM pg_file_settings WHERE name IN ('sync_replication_slots', 'hot_standby_feedback', 'synchronized_standby_slots') AND sourcefile LIKE '%postgresql.auto.conf') s \gexec
+SELECT pg_reload_conf();
+EOF
+        done
+    done
+    mig_cib_set migration-failover ""
+    mig_cib_set migration-mirror-incomplete ""
+}
+
+# Remove subscription $3 in database $2 of cluster $1 also if its slot is gone
+# or the publisher cannot be reached
+mig_drop_subscription() {
+    [ "$(mig_sql "$1" "$2" "SELECT count(*) FROM pg_subscription WHERE subname = '$3' AND subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())" 2>/dev/null)" = "1" ] || return 0
+    mig_sql_script "$1" "$2" <<< "DROP SUBSCRIPTION $3;" >/dev/null && return 0
+    mig_sql_script "$1" "$2" <<< "ALTER SUBSCRIPTION $3 DISABLE; ALTER SUBSCRIPTION $3 SET (slot_name = NONE); DROP SUBSCRIPTION $3;" >/dev/null
+}
+
 # Run function $1 with the arguments $2... and each database, in parallel. A
 # failure puts its output into MIG_REASON.
 mig_each_database() {
@@ -2411,7 +2672,8 @@ mig_block_ddl() { mig_ddl_mode "$1" "$2" block || { echo "a schema change on $1 
 
 # Creating a slot waits up to 15 s on an idle server
 mig_create_slot() {
-    mig_sql "$1" "$3" "SELECT pg_create_logical_replication_slot('pgtwin_migrate_${2}_slot_${3}', 'pgoutput') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'pgtwin_migrate_${2}_slot_${3}')" 2>&1
+    local opt; opt=$(mig_failover_option); [ -z "$opt" ] || opt=", failover => true"
+    mig_sql "$1" "$3" "SELECT pg_create_logical_replication_slot('pgtwin_migrate_${2}_slot_${3}', 'pgoutput'${opt}) WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'pgtwin_migrate_${2}_slot_${3}')" 2>&1
 }
 
 # All tables of the mirror from $1 to $2 are complete
@@ -2440,7 +2702,7 @@ EOF
     tables=$(sed -n 's/^tables //p' <<< "$out")
     out=$(mig_sql_script "$from" "$db" <<EOF
 DROP PUBLICATION IF EXISTS ${old}_pub_${db};
-CREATE SUBSCRIPTION ${new}_sub_${db} CONNECTION 'host=$(mig_replication_vip "$to") port=${OCF_RESKEY_pgport} dbname=${db} user=${OCF_RESKEY_migration_dbuser}' PUBLICATION ${new}_pub_${db} WITH (create_slot = false, enabled = false, slot_name = '${new}_slot_${db}', copy_data = false);
+CREATE SUBSCRIPTION ${new}_sub_${db} CONNECTION '$(mig_conninfo "$to" "$db")' PUBLICATION ${new}_pub_${db} WITH (create_slot = false, enabled = false, synchronous_commit = on$(mig_failover_option "$(mig_side "$from")"), slot_name = '${new}_slot_${db}', copy_data = false);
 SELECT 'states ' || count(*) FILTER (WHERE srsubstate = 'r') || ' ' || count(*) FROM pg_subscription_rel JOIN pg_subscription s ON s.oid = srsubid WHERE subname = '${new}_sub_${db}';
 EOF
     ) || { echo "$from: $out"; return 1; }
@@ -2550,6 +2812,7 @@ mig_cutover_prepare() {
 
     mig_log "Step 4: turning the mirror around (${old_direction} to ${new_direction})"
     mig_each_database mig_turn_database "$from" "$to" "$old_direction" "$new_direction" || return 1
+    mig_cib_set migration-failover "$to $(discover_cluster_node "$to" Promoted 2>/dev/null) no $(discover_cluster_node "$from" Promoted 2>/dev/null) no"
     mig_log "OK: ${new_direction} direction complete, $((SECONDS - t0)) s since step 1"
     return 0
 }
@@ -2673,6 +2936,7 @@ mig_cutover_check() {
         mig_start_job
         return 0
     fi
+    [ -z "$(mig_cib_attr migration-mirror-incomplete)" ] || return 1
     current=$(get_current_production_cluster) || return 1
     failed=$(mig_cib_attr migration-cutover-failed) || return 1
     if [ "$OCF_RESKEY_production_cluster" = "$current" ]; then
@@ -2709,6 +2973,18 @@ pgtwin_migrate_start() {
     fi
 
     mig_production_ip_valid "$current_production" || return $OCF_ERR_CONFIGURED
+
+    local lost
+    lost=$(mig_cib_attr migration-mirror-incomplete) || return $OCF_ERR_GENERIC
+    if [ -n "$lost" ]; then
+        ocf_exit_reason "The mirror is incomplete (${lost}) and has to be set up again: README, Mirror lost"
+        return $OCF_ERR_CONFIGURED
+    fi
+    if [ -n "$(mig_cib_attr migration-failover)" ] && \
+       ! { discover_cluster_node "$OCF_RESKEY_source_cluster" Promoted && discover_cluster_node "$OCF_RESKEY_target_cluster" Promoted; } >/dev/null; then
+        ocf_log info "The mirror is set up, but one pair has no primary at the moment: the monitor goes on when it has"
+        return $OCF_SUCCESS
+    fi
 
     # Determine replication direction based on production cluster
     local active_direction
@@ -2863,6 +3139,9 @@ pgtwin_migrate_start() {
     for db in $DB_LIST; do
         found=$(mig_database_valid "$([ "$active_direction" = "forward" ] && echo "$OCF_RESKEY_source_cluster" || echo "$OCF_RESKEY_target_cluster")" "$db") || problems="${problems}${problems:+; }${found//$'\n'/; }"
     done
+    for db in "$OCF_RESKEY_source_cluster" "$OCF_RESKEY_target_cluster"; do
+        found=$(mig_workers_valid "$db") || problems="${problems}${problems:+; }${found}"
+    done
     if [ -n "$problems" ]; then
         ocf_exit_reason "Cannot be migrated as it is: ${problems}"
         return $OCF_ERR_CONFIGURED
@@ -2968,7 +3247,10 @@ pgtwin_migrate_stop() {
     rm -f "$(mig_running_file)"
 
     # v2.0: Check finalize_replication flag
-    if ocf_is_true "$OCF_RESKEY_finalize_replication"; then
+    # Pacemaker may call stop with the parameters of an earlier start (seen after
+    # a failed one): the configuration of now has to say so as well
+    if ocf_is_true "$OCF_RESKEY_finalize_replication" && \
+       ocf_is_true "$(mig_primitive_param "$OCF_RESOURCE_INSTANCE" finalize_replication)"; then
         ocf_log info "finalize_replication=true - performing full cleanup"
 
         # Get database list for cleanup
@@ -3014,6 +3296,8 @@ pgtwin_migrate_monitor() {
     monitor_count=$((monitor_count + 1))
     echo "$monitor_count" > "$monitor_counter_file"
 
+    mig_failover_check "$(get_current_production_cluster)" || return $OCF_ERR_CONFIGURED
+
     # Step 1: Discover source and target nodes (based on configured roles)
     local source_node=$(discover_cluster_node "$OCF_RESKEY_source_cluster" "$OCF_RESKEY_source_node_role")
     local target_node=$(discover_cluster_node "$OCF_RESKEY_target_cluster" "Promoted")
@@ -3027,7 +3311,9 @@ pgtwin_migrate_monitor() {
             ocf_log warn "Source cluster: $OCF_RESKEY_source_cluster, Source node: ${source_node:-NOT FOUND}"
             ocf_log warn "Target cluster: $OCF_RESKEY_target_cluster, Target node: ${target_node:-NOT FOUND}"
         fi
-        return $OCF_NOT_RUNNING
+        # A pair in the middle of a failover: nothing a restart of this
+        # resource could improve (before 2.4.0: NOT_RUNNING)
+        return $OCF_SUCCESS
     fi
 
     # Step 1b: Periodic slot health check (every 5th monitor cycle to reduce overhead)

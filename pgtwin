@@ -2931,15 +2931,22 @@ standby_conninfo_auth_outdated() {
     return 1
 }
 
+# True if this standby is to copy logical slots (sync_replication_slots, set by
+# pgtwin-migrate with ALTER SYSTEM) but was configured without dbname (<= 1.8.8)
+standby_conninfo_dbname_missing() {
+    grep -qE "^sync_replication_slots *= *'?(on|true)" "${PGDATA}/postgresql.auto.conf" 2>/dev/null || return 1
+    grep "^primary_conninfo" "${PGDATA}/postgresql.auto.conf" | grep -qv "dbname="
+}
+
 # Rewrite primary_conninfo of a running standby when conn_require_auth changed
-# (same host; PostgreSQL restarts the walreceiver on reload)
+# or dbname is missing (same host; PostgreSQL restarts the walreceiver on reload)
 standby_conninfo_sync_auth() {
     local host rep_user
-    standby_conninfo_auth_outdated || return 0
+    standby_conninfo_auth_outdated || standby_conninfo_dbname_missing || return 0
     host=$(grep "^primary_conninfo" "${PGDATA}/postgresql.auto.conf" | sed -n "s/.*host=\([^ ']*\).*/\1/p")
     rep_user=$(get_replication_user 2>/dev/null)
     if [ -n "$host" ] && [ -n "$rep_user" ]; then
-        ocf_log info "conn_require_auth is '${OCF_RESKEY_conn_require_auth}': updating primary_conninfo of this standby"
+        ocf_log info "Updating primary_conninfo of this standby (conn_require_auth is '${OCF_RESKEY_conn_require_auth}', or dbname was missing)"
         finalize_standby_config "$host" "$rep_user"
     fi
 }
@@ -5497,10 +5504,12 @@ create_replication_slot() {
 }
 
 # standby_conninfo <primary host> <replication user>: value of primary_conninfo
+# dbname is only used to copy logical failover slots from the primary
+# (sync_replication_slots, PostgreSQL 17+); streaming replication ignores it.
 standby_conninfo() {
     ensure_pgpass || PGPASS_FILE=""
     get_application_name
-    echo "host=$1 port=${OCF_RESKEY_pgport} user=$2 application_name=${APPLICATION_NAME} sslmode=prefer${PGPASS_FILE:+ passfile=${PGPASS_FILE}}${REMOTE_CONNINFO}"
+    echo "host=$1 port=${OCF_RESKEY_pgport} user=$2 dbname=postgres application_name=${APPLICATION_NAME} sslmode=prefer${PGPASS_FILE:+ passfile=${PGPASS_FILE}}${REMOTE_CONNINFO}"
 }
 
 # write_standby_conf <primary host> <replication user>: make the stopped data
