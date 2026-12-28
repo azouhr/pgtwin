@@ -2447,7 +2447,8 @@ mig_cutover_switch() {
 # (synchronized_standby_slots). Otherwise the subscriber could be ahead of the
 # new primary, and what that writes next would be taken for known.
 # Receiving pair: a change is confirmed only when its standby has it
-# (synchronous_commit of the subscription, synchronous replication).
+# (synchronous_commit of the subscription, synchronous replication), unless
+# there is much to catch up.
 #
 # Whether both hold is recorded with every monitor, together with the primaries
 # (property migration-failover). A failover at another time may have lost
@@ -2534,17 +2535,47 @@ EOF
     echo yes
 }
 
-# Can the receiving pair $1 (primary $2) fail over? Prints yes or the reason.
+# How the subscriptions on cluster $1 confirm changes. on: each one when the
+# standby has it; off: at full speed, the standby may lack the last ones. The
+# running workers take it over without a restart.
+mig_apply_sync() {
+    local d dir rc=0
+    if [ "$(mig_side "$1")" = "target" ]; then dir=forward; else dir=reverse; fi
+    for d in $DB_LIST; do
+        mig_sql "$1" "$d" "ALTER SUBSCRIPTION pgtwin_migrate_${dir}_sub_${d} SET (synchronous_commit = $2)" >/dev/null 2>&1 || rc=1
+    done
+    return $rc
+}
+
+# Can the receiving pair $1 (primary $2) fail over? $3: publishing cluster, $4:
+# its primary. Prints yes, the reason why not, or unknown.
+# Waiting for the standby costs a disk write on both nodes for every single
+# transaction, while production writes many at once: with more than
+# lag_threshold to catch up, speed comes first.
 mig_subscriber_safe() {
-    local st dir
+    local st dir left; local -a s
     if [ "$(mig_side "$1")" = "target" ]; then dir=forward; else dir=reverse; fi
     st=$(mig_node_sql "$1" "$2" <<EOF
-SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pg_stat_replication WHERE sync_state IN ('sync', 'quorum')) THEN 'no synchronous standby'
-            WHEN EXISTS (SELECT 1 FROM pg_subscription WHERE subname IN ($(printf "'pgtwin_migrate_${dir}_sub_%s'," $DB_LIST | sed 's/,$//')) AND subsynccommit NOT IN ('on', 'remote_apply')) THEN 'subscription does not wait for the standby'
-            ELSE 'yes' END;
+SELECT EXISTS (SELECT 1 FROM pg_stat_replication WHERE sync_state IN ('sync', 'quorum')),
+       (SELECT count(*) FROM pg_subscription WHERE subname IN ($(printf "'pgtwin_migrate_${dir}_sub_%s'," $DB_LIST | sed 's/,$//')) AND subsynccommit NOT IN ('on', 'remote_apply'));
 EOF
-    ) || st=unknown
-    echo "$st"
+    ) && left=$(mig_node_sql "$3" "$4" <<EOF
+SELECT coalesce(max(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) / 1024, 0)::bigint FROM pg_replication_slots WHERE $(mig_slot_filter "$3") AND slot_name LIKE 'pgtwin%';
+EOF
+    ) && [[ "$left" =~ ^-?[0-9]+$ ]] || { echo unknown; return; }
+    IFS='|' read -r -a s <<< "$st"
+    if [ "$left" -gt "$OCF_RESKEY_lag_threshold" ]; then
+        # Recorded before it is true
+        [ "${s[1]}" != "0" ] || { mig_failover_record sub no; mig_apply_sync "$1" off; }
+        echo "catching up at full speed, ${left} KB left"; return
+    fi
+    if [ "${s[1]}" != "0" ]; then
+        # Holds for what is confirmed from now on: yes with the next monitor
+        mig_apply_sync "$1" on
+        echo "caught up, changes are confirmed by the standby from now on"; return
+    fi
+    [ "${s[0]}" = "t" ] || { echo "no synchronous standby"; return; }
+    echo yes
 }
 
 # migration-failover: "<publishing cluster> <its primary> <yes|no> <primary of the receiving pair> <yes|no>"
@@ -2596,7 +2627,7 @@ mig_failover_check() {
     ps=$(discover_cluster_node "$pub" Unpromoted 2>/dev/null)
     for n in "$pp" "$ps"; do [ -z "$n" ] || mig_slot_settings "$pub" "$n" >/dev/null; done
     for n in "$sp" "$(discover_cluster_node "$sub" Unpromoted 2>/dev/null)"; do [ -z "$n" ] || mig_slot_settings "$sub" "$n" >/dev/null; done
-    psafe=$(mig_publisher_safe "$pub" "$pp" "$ps"); ssafe=$(mig_subscriber_safe "$sub" "$sp")
+    psafe=$(mig_publisher_safe "$pub" "$pp" "$ps"); ssafe=$(mig_subscriber_safe "$sub" "$sp" "$pub" "$pp")
     r=(); read -r -a r <<< "$(mig_cib_attr migration-failover)"
     if [ "${r[0]:-}" = "$pub" ]; then
         [ "$psafe" != "unknown" ] || psafe="${r[2]}"
@@ -2784,6 +2815,9 @@ mig_cutover_prepare() {
     # Once complete they stay so: new tables need a schema change
     mig_each_database mig_tables_ready "$from" "$to" && ready=true
     MIG_REASON=""
+
+    # Writes are about to stop: what is left has to arrive quickly
+    mig_failover_record sub no; mig_apply_sync "$to" off
 
     mig_log "Step 1: ${from} read-only, ending client sessions"
     t0=$SECONDS
