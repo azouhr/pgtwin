@@ -421,7 +421,9 @@ ssh root@<source-primary> "sudo -u postgres psql -c \
 ## Requirements
 
 - Two pgtwin-managed PostgreSQL clusters (source and target) in one Pacemaker cluster, both healthy.
-- Source and target can run the same or different PostgreSQL major versions (logical replication).
+- **PostgreSQL 17 or later on both clusters**, the same or different major versions. Failover slots exist only from
+  17 on: with an older version on either side the mirror is lost with every failover, and that is not tested.
+- pgtwin 1.8.9 or later on every node.
 - `pgtwin-migrate` installed on every node of both clusters.
 
 The steps below are what the 2026-11 lab setup (PG17 pair pg1/pg2, PG18 pair pg3/pg4) needed.

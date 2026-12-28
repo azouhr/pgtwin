@@ -21,6 +21,8 @@ Without logical replication, only 5 and the unexpected name in 3 make a differen
 
 ## pgtwin-migrate 2.4.0 (experimental)
 
+**Requires PostgreSQL 17 or later on both clusters.**
+
 Migration from one major version to the next (or between two installations) with an interruption of seconds. Lab, PG17
 and PG18, four writers, no acknowledged row missing, schema and data identical afterwards:
 

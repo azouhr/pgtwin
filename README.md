@@ -37,7 +37,7 @@ pgtwin-migrate enables **zero-downtime PostgreSQL migrations** using logical rep
 
 ### Use Cases
 
-- **Major version upgrades** (e.g., PostgreSQL 15 → 17)
+- **Major version upgrades** (e.g., PostgreSQL 17 → 18); PostgreSQL 17 or later on both sides
 - **Vendor migrations** (e.g., on-premise → cloud)
 - **Hosting provider changes** (e.g., AWS → self-hosted)
 - **Architecture changes** (e.g., physical → containerized)
@@ -433,7 +433,8 @@ See [doc/BUGFIX_PG_BASEBACKUP_FINALIZATION.md](doc/BUGFIX_PG_BASEBACKUP_FINALIZA
 
 ## Requirements
 
-- **PostgreSQL**: 17.x (earlier versions may work but untested)
+- **PostgreSQL**: 17 or later (tested with 17 and 18; earlier versions may work but are untested). pgtwin-migrate: 17 or
+  later on both clusters
 - **OS**: Linux (openSUSE Tumbleweed tested)
 - **Pacemaker**: 3.0.1 or higher
 - **Corosync**: 3.x
