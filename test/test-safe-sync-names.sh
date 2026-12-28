@@ -46,7 +46,9 @@ for f in enable_sync_replication; do eval "$(sed -n "/^$f() {/,/^}/p" "$AGENT")"
 sql_local() { echo "$CURRENT"; }
 pgtwin_peer() { [ -n "$PEER" ] && echo "$PEER"; }
 set_sync_names() { SET="$1"; }
+standby_streams() { [ "${STREAMS:-yes}" = yes ]; }
 enable() { SET=unchanged; enable_sync_replication; if [ "$SET" = "$2" ]; then pass=$((pass+1)); echo "PASS: $1"; else fail=$((fail+1)); echo "FAIL: $1 (set '$SET', wanted '$2')"; fi; }
+STREAMS=no; enable "standby started but does not stream yet (pg_basebackup) -> unchanged, no commit waits" unchanged; STREAMS=yes
 CURRENT="";                    PEER="pg-b"; enable "standby started: the peer's application_name" "pg_b"
 CURRENT="FIRST 1 (pg_b, pgx)"; PEER="pg-b"; enable "setting of the administrator is kept" unchanged
 CURRENT="";                    PEER="";     enable "peer unknown: left to the monitor, no '*'" unchanged

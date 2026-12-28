@@ -6412,10 +6412,16 @@ disable_sync_replication() {
     ocf_log info "Synchronous replication disabled"
 }
 
+# standby_streams <application_name as in synchronous_standby_names>
+standby_streams() {
+    local name="${1//\"/}"
+    [ "$(sql_local "SELECT count(*) > 0 FROM pg_stat_replication WHERE state = 'streaming' AND application_name = '${name}'")" = "t" ]
+}
+
 enable_sync_replication() {
     # The name of the peer, never '*' (see get_safe_synchronous_standby_names).
     # FIRST/ANY set by the administrator stays, as everywhere else (1.6.18).
-    local peer current
+    local peer current app
     current=$(sql_local "SHOW synchronous_standby_names")
     if echo "$current" | grep -qE '^FIRST |^ANY '; then
         ocf_log info "synchronous_standby_names='${current}' is set by the administrator, unchanged"
@@ -6426,9 +6432,17 @@ enable_sync_replication() {
         ocf_log info "The peer's name is not known: the next monitor enables synchronous replication when the standby streams"
         return 0
     fi
+    # The start action also returns while a pg_basebackup of the standby has only
+    # begun. Naming it now would block every commit until the copy is complete
+    # (11 s for 1.2 GB, long enough for k3s to lose its leases).
+    app=$(node_app_name "$peer")
+    if ! standby_streams "$app"; then
+        ocf_log info "Standby ${peer} does not stream yet: the next monitor enables synchronous replication when it does"
+        return 0
+    fi
     ocf_log info "Enabling synchronous replication (standby ${peer} started)"
 
-    set_sync_names "$(node_app_name "$peer")"
+    set_sync_names "$app"
 
     ocf_log info "Synchronous replication enabled"
 }
