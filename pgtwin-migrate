@@ -1731,14 +1731,11 @@ setup_publication() {
 
 setup_subscription() {
     # Usage: setup_subscription <source|target> <host> <subscription> <conninfo> <publication> <slot> <database> <copy_data: true|false>
-    # MIG_USE_PRESLOT=true (cutover): the slot exists already; the subscription
-    # is created disabled, the cutover advances the slot and enables it
-    local out slot_opts="create_slot = true"
+    local out
     case "$8" in true|false) ;; *) ocf_log err "setup_subscription: copy_data must be true or false, not '$8'"; return 1 ;; esac
     check_subscription_exists "$1" "$2" "$3" "$7" && return 0
-    [ "${MIG_USE_PRESLOT:-false}" = "true" ] && slot_opts="create_slot = false, enabled = false"
     out=$(run_as_postgres_user "$1" psql -X -h "$2" -p "$OCF_RESKEY_pgport" -U "$OCF_RESKEY_migration_dbuser" -d "$7" -qAt \
-        -c "CREATE SUBSCRIPTION ${3} CONNECTION '${4}' PUBLICATION ${5} WITH (${slot_opts}, slot_name = '${6}', copy_data = ${8})" 2>&1) || {
+        -c "CREATE SUBSCRIPTION ${3} CONNECTION '${4}' PUBLICATION ${5} WITH (create_slot = true, slot_name = '${6}', copy_data = ${8})" 2>&1) || {
         ocf_log err "[${7}] Cannot create subscription ${3}: ${out}"; return 1; }
 }
 
@@ -2030,17 +2027,6 @@ mig_refresh_matviews() {
             [ "$done_one" = "true" ] || { MIG_REASON="[${d}] cannot fill the materialized view(s) $(paste -sd, <<< "$next") on $1: ${out}"; return 1; }
             left="$next"
         done
-    done
-}
-
-# Set all sequences on cluster $2 to the values of cluster $1 (read-only by now)
-mig_copy_sequences() {
-    local d values out
-    for d in $DB_LIST; do
-        values=$(mig_sql "$1" "$d" "SELECT format('SELECT pg_catalog.setval(%L::regclass, %s);', format('%I.%I', schemaname, sequencename), last_value) FROM pg_sequences WHERE last_value IS NOT NULL" 2>&1) || {
-            MIG_REASON="[${d}] cannot read the sequences: ${values}"; return 1; }
-        [ -n "$values" ] || continue
-        out=$(mig_sql_script "$2" "$d" <<< "BEGIN; ${values} COMMIT;") || { MIG_REASON="[${d}] cannot set the sequences on $2: ${out}"; return 1; }
     done
 }
 
@@ -2442,90 +2428,144 @@ mig_cutover_switch() {
     return 0
 }
 
+# Run function $1 with the arguments $2... and each database, in parallel. A
+# failure puts its output into MIG_REASON.
+mig_each_database() {
+    local fn="$1" d dir pid rc=0; shift
+    local -A pids
+    dir=$(mktemp -d "${HA_RSCTMP}/pgtwin-migrate.XXXXXX") || { MIG_REASON="no temporary directory"; return 1; }
+    for d in $DB_LIST; do "$fn" "$@" "$d" > "$dir/$d" 2>&1 & pids[$d]=$!; done
+    for d in $DB_LIST; do
+        wait "${pids[$d]}" || { [ $rc -ne 0 ] || MIG_REASON="[${d}] $(tr '\n' ' ' < "$dir/$d")"; rc=1; }
+    done
+    rm -rf "$dir"
+    return $rc
+}
+
+mig_block_ddl() { mig_ddl_mode "$1" "$2" block || { echo "a schema change on $1 is still running"; return 1; }; }
+
+# Creating a slot waits up to 15 s on an idle server
+mig_create_slot() {
+    mig_sql "$1" "$3" "SELECT pg_create_logical_replication_slot('pgtwin_migrate_${2}_slot_${3}', 'pgoutput') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'pgtwin_migrate_${2}_slot_${3}')" 2>&1
+}
+
+# All tables of the mirror from $1 to $2 are complete
+mig_tables_ready() {
+    local st; local -a s
+    st=$(mig_mirror_state "$1" "$2" "$3") || return 1
+    read -r -a s <<< "$st"
+    [ "${s[2]}" = "0" ] && [ "${s[4]}" = "0" ]
+}
+
+# Turn the mirror of database $5 around, with the writes stopped and both sides
+# equal. Usage: mig_turn_database <from> <to> <old_direction> <new_direction> <db>
+# On the new publisher the slot (step 0b) is advanced past everything the old
+# direction has applied and past the new publication: nobody writes there yet,
+# so the new direction begins exactly here. On the new subscriber nothing may be
+# copied, and no table may be missing.
+mig_turn_database() {
+    local from="$1" to="$2" old="pgtwin_migrate_$3" new="pgtwin_migrate_$4" db="$5" out tables states
+    out=$(mig_sql_script "$to" "$db" <<EOF
+DROP SUBSCRIPTION IF EXISTS ${old}_sub_${db};
+CREATE PUBLICATION ${new}_pub_${db} FOR ALL TABLES;
+SELECT 'position ' || end_lsn FROM pg_replication_slot_advance('${new}_slot_${db}', pg_current_wal_lsn());
+SELECT 'tables ' || count(*) FROM pg_publication_tables WHERE pubname = '${new}_pub_${db}';
+EOF
+    ) || { echo "$to: $out"; return 1; }
+    tables=$(sed -n 's/^tables //p' <<< "$out")
+    out=$(mig_sql_script "$from" "$db" <<EOF
+DROP PUBLICATION IF EXISTS ${old}_pub_${db};
+CREATE SUBSCRIPTION ${new}_sub_${db} CONNECTION 'host=$(mig_replication_vip "$to") port=${OCF_RESKEY_pgport} dbname=${db} user=${OCF_RESKEY_migration_dbuser}' PUBLICATION ${new}_pub_${db} WITH (create_slot = false, enabled = false, slot_name = '${new}_slot_${db}', copy_data = false);
+SELECT 'states ' || count(*) FILTER (WHERE srsubstate = 'r') || ' ' || count(*) FROM pg_subscription_rel JOIN pg_subscription s ON s.oid = srsubid WHERE subname = '${new}_sub_${db}';
+EOF
+    ) || { echo "$from: $out"; return 1; }
+    states=$(sed -n 's/^states //p' <<< "$out")
+    [ -n "$tables" ] && [ "$states" = "$tables $tables" ] || { echo "subscription has '${states}' complete/all tables, the publication ${tables:-?}"; return 1; }
+    out=$(mig_sql "$from" "$db" "ALTER SUBSCRIPTION ${new}_sub_${db} ENABLE" 2>&1) || { echo "$from: $out"; return 1; }
+}
+
+# Stop the writes on cluster $1 and print the WAL position after the last one
+mig_stop_writes() {
+    local before out end=$((SECONDS + 20))
+    before=$(mig_sql_script "$1" postgres <<EOF
+ALTER ROLE "${OCF_RESKEY_migration_dbuser}" SET default_transaction_read_only = off;
+SELECT pg_conf_load_time();
+ALTER SYSTEM SET default_transaction_read_only = true;
+SELECT 'reload' WHERE pg_reload_conf();
+EOF
+    ) && [[ "$before" == *reload ]] || { echo "cannot set $1 read-only: ${before}"; return 1; }
+    before="${before%%$'\n'*}"
+    # A new session has the settings of the postmaster: only when it has read
+    # the file, every new client is read-only, and the old ones can be ended.
+    # pg_terminate_backend waits for each: a commit that was under way is then
+    # before the position read afterwards. Not ended: local sessions, the
+    # migration user, roles with REPLICATION (pgtwin's checks from the peer).
+    while :; do
+        out=$(mig_sql_script "$1" postgres <<EOF
+SELECT 'old' WHERE pg_conf_load_time() = '${before}';
+SELECT 'exempt' WHERE current_setting('default_transaction_read_only') = 'off';
+SELECT 'left' FROM (SELECT pg_terminate_backend(pid, 5000) AS ended FROM pg_stat_activity WHERE pg_conf_load_time() <> '${before}' AND backend_type = 'client backend' AND client_addr IS NOT NULL AND pid <> pg_backend_pid() AND usename <> '${OCF_RESKEY_migration_dbuser}' AND NOT coalesce((SELECT rolreplication FROM pg_roles WHERE rolname = usename), false)) t WHERE NOT ended;
+SELECT 'position ' || pg_current_wal_lsn();
+EOF
+        ) || { echo "$1: ${out}"; return 1; }
+        case "$out" in
+            old*) ;;
+            *left*) echo "a client session on $1 does not end"; return 1 ;;
+            exempt*position*) echo "${out##*position }"; return 0 ;;
+            *) echo "${OCF_RESKEY_migration_dbuser} is read-only on $1 as well"; return 1 ;;
+        esac
+        [ $SECONDS -lt $end ] || { echo "$1 does not read its configuration"; return 1; }
+        sleep 0.1
+    done
+}
+
+# Sequences of database $3 from cluster $1 (read-only by now) to cluster $2
+mig_copy_sequences() {
+    local values
+    values=$(mig_sql "$1" "$3" "SELECT format('SELECT pg_catalog.setval(%L::regclass, %s);', format('%I.%I', schemaname, sequencename), last_value) FROM pg_sequences WHERE last_value IS NOT NULL" 2>&1) || {
+        echo "cannot read the sequences: ${values}"; return 1; }
+    [ -z "$values" ] || mig_sql_script "$2" "$3" <<< "BEGIN; ${values} COMMIT;"
+}
+
 # Phase "prepare": everything up to the point where the address can move
 mig_cutover_prepare() {
-    local from="$1" to="$2" old_direction="$3" new_direction="$4"
-    local d out ended target_lsn state now end left
-    local from_side from_host
-    from_side=$(mig_side "$from"); from_host=$(mig_replication_vip "$from")
+    local from="$1" to="$2" old_direction="$3" new_direction="$4" target_lsn state end ready=false t0
 
-    # Slots first: creating one waits up to 15 s on an idle server, which must
-    # not count against the time without writes. They are advanced in step 4b.
-    mig_log "Step 0b: ${new_direction} slots on ${to}"
-    for d in $DB_LIST; do
-        out=$(mig_sql "$to" "$d" "SELECT pg_create_logical_replication_slot('pgtwin_migrate_${new_direction}_slot_${d}', 'pgoutput') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'pgtwin_migrate_${new_direction}_slot_${d}')" 2>&1) || {
-            MIG_REASON="cannot create the ${new_direction} slot of ${d}: ${out}"; return 1; }
-    done
+    mig_log "Step 0b: ${new_direction} slots on ${to}, no more schema changes on ${from}"
+    mig_each_database mig_create_slot "$to" "$new_direction" || return 1
+    mig_each_database mig_block_ddl "$from" || return 1
+    # Once complete they stay so: new tables need a schema change
+    mig_each_database mig_tables_ready "$from" "$to" && ready=true
+    MIG_REASON=""
 
-    for d in $DB_LIST; do
-        mig_ddl_mode "$from" "$d" block || { MIG_REASON="[${d}] a schema change on ${from} is still running"; return 1; }
-    done
+    mig_log "Step 1: ${from} read-only, ending client sessions"
+    t0=$SECONDS
+    target_lsn=$(mig_stop_writes "$from") || { MIG_REASON="$target_lsn"; return 1; }
 
-    mig_log "Step 1: ${from} read-only"
-    # The migration user still has to drop and create directions there
-    out=$(mig_sql "$from" postgres "ALTER ROLE \"${OCF_RESKEY_migration_dbuser}\" SET default_transaction_read_only = off" 2>&1) || {
-        MIG_REASON="cannot exempt ${OCF_RESKEY_migration_dbuser} from read-only: ${out}"; return 1; }
-    set_cluster_read_only "$from_side" "$from_host" "true" postgres || { MIG_REASON="cannot set ${from} read-only"; return 1; }
-    # Sessions that began a transaction before the reload could still commit.
-    # Not ended: local sessions, the migration user, roles with REPLICATION.
-    ended=$(mig_sql "$from" postgres "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND client_addr IS NOT NULL AND pid <> pg_backend_pid() AND usename <> '${OCF_RESKEY_migration_dbuser}' AND NOT COALESCE((SELECT rolreplication FROM pg_roles WHERE rolname = usename), false)) t" 2>/dev/null)
-    [[ "$ended" =~ ^[0-9]+$ ]] || { MIG_REASON="cannot end the client sessions on ${from}"; return 1; }
-    [ "$(mig_sql "$from" postgres "SHOW default_transaction_read_only" 2>/dev/null)" = "off" ] || {
-        MIG_REASON="${OCF_RESKEY_migration_dbuser} itself is read-only on ${from}"; return 1; }
-    mig_log "OK: ${ended} client session(s) ended"
-
-    mig_log "Step 2: waiting for the ${old_direction} mirror"
-    target_lsn=$(mig_sql "$from" postgres "SELECT pg_current_wal_lsn()" 2>/dev/null)
-    case "$target_lsn" in */*) ;; *) MIG_REASON="cannot read the WAL position of ${from}"; return 1 ;; esac
+    mig_log "Step 2: waiting until ${to} has everything up to ${target_lsn}"
     end=$((SECONDS + 60))
     while :; do
         if state=$(direction_slot_state "$old_direction" "$target_lsn"); then
             set -- $state
             [ "$1" = "$2" ] || { MIG_REASON="only ${2} of ${1} ${old_direction} slots exist: the mirror is incomplete"; return 1; }
+            # Tables that were still being copied: with the writes stopped, what
+            # is left only gets smaller
             if [ "$4" = "0" ]; then
-                # Tables that were still being copied: with the writes stopped,
-                # what is left only gets smaller
-                left=0
-                for d in $DB_LIST; do
-                    state=$(mig_mirror_state "$from" "$to" "$d") && set -- $state && [ "$3" = "0" ] && [ "$5" = "0" ] || left=1
-                done
-                [ "$left" = "0" ] && break
+                [ "$ready" = "true" ] || { mig_each_database mig_tables_ready "$from" "$to" && ready=true; }
+                [ "$ready" = "true" ] && break
             fi
         fi
-        [ $SECONDS -lt $end ] || { MIG_REASON="the ${old_direction} mirror did not confirm ${target_lsn} within 60 s"; return 1; }
-        sleep 0.5
+        [ $SECONDS -lt $end ] || { MIG_REASON="${to} did not get everything up to ${target_lsn} within 60 s"; return 1; }
+        sleep 0.2
     done
-    mig_log "OK: all slots confirmed ${target_lsn}, all tables complete"
+    MIG_REASON=""
 
-    mig_log "Step 2b: sequences"
-    mig_copy_sequences "$from" "$to" || return 1
+    mig_log "Step 3: sequences"
+    mig_each_database mig_copy_sequences "$from" "$to" || return 1
 
-    mig_log "Step 3: deleting the ${old_direction} direction"
-    delete_replication_direction "$old_direction"
-
-    mig_log "Step 4: creating the ${new_direction} direction"
-    MIG_USE_PRESLOT=true
-    create_replication_direction "$new_direction" "false" || { MIG_USE_PRESLOT=false; MIG_REASON="cannot create the ${new_direction} direction"; return 1; }
-    MIG_USE_PRESLOT=false
-
-    # Both sides hold the same: every table is subscribed and none is copied
-    for d in $DB_LIST; do
-        state=$(mig_mirror_state "$to" "$from" "$d") && set -- $state && [ "$3" = "0" ] && [ "$5" = "0" ] || {
-            MIG_REASON="[${d}] the ${new_direction} subscription would copy tables or misses some (${state:-unknown})"; return 1; }
-    done
-
-    # Nobody writes on the new production yet: its current position is where the
-    # new direction has to begin. What lies before is the old direction's apply.
-    now=$(mig_sql "$to" postgres "SELECT pg_current_wal_lsn()" 2>/dev/null)
-    case "$now" in */*) ;; *) MIG_REASON="cannot read the WAL position of ${to}"; return 1 ;; esac
-    for d in $DB_LIST; do
-        out=$(mig_sql "$to" "$d" "SELECT pg_replication_slot_advance('pgtwin_migrate_${new_direction}_slot_${d}', '${now}')" 2>&1) || {
-            MIG_REASON="cannot advance the ${new_direction} slot of ${d}: ${out}"; return 1; }
-        out=$(mig_sql "$from" "$d" "ALTER SUBSCRIPTION pgtwin_migrate_${new_direction}_sub_${d} ENABLE" 2>&1) || {
-            MIG_REASON="cannot enable the ${new_direction} subscription of ${d}: ${out}"; return 1; }
-    done
-    mig_direction_complete "$new_direction" || { MIG_REASON="the ${new_direction} direction is not complete"; return 1; }
-    mig_log "OK: ${new_direction} direction complete from ${now}"
+    mig_log "Step 4: turning the mirror around (${old_direction} to ${new_direction})"
+    mig_each_database mig_turn_database "$from" "$to" "$old_direction" "$new_direction" || return 1
+    mig_log "OK: ${new_direction} direction complete, $((SECONDS - t0)) s since step 1"
     return 0
 }
 
