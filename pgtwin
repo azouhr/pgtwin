@@ -4774,6 +4774,7 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
 
 # Container mode: stop and remove the container after PostgreSQL has stopped
 stop_container() {
+    [ "${PGTWIN_KEEP_CONTAINER:-false}" = "true" ] && return 0
     container_mode_on && type pgtwin_container_stop >/dev/null 2>&1 || return 0
     ocf_log info "Stopping container"
     pgtwin_container_stop
@@ -4784,6 +4785,7 @@ pgsql_stop() {
 
     if ! pgsql_is_running; then
         ocf_log info "PostgreSQL is already stopped"
+        stop_container    # a demote before this stop leaves it running
         return $OCF_SUCCESS
     fi
 
@@ -5578,9 +5580,14 @@ pgsql_demote() {
     # (tickle_record), while PostgreSQL still holds them
     [ "$peer_streaming" = "true" ] && tickle_record
 
-    # Stop PostgreSQL
+    # Stop PostgreSQL. The container stays: the handover record and the standby
+    # configuration are written through it, and while the node shuts down
+    # systemd refuses to start it again. Without the record the peer waited up
+    # to 30 s for the data state of this node.
+    local PGTWIN_KEEP_CONTAINER=true
     pgsql_stop
     rc=$?
+    PGTWIN_KEEP_CONTAINER=false
     if [ $rc -ne 0 ]; then
         return $rc
     fi
@@ -5601,6 +5608,7 @@ pgsql_demote() {
         return $OCF_SUCCESS
     fi
     rm -f "$stop_file" 2>/dev/null
+    stop_container    # the next command starts it, with a new image if there is one
 
     # v1.7.0: Check for timeline divergence before attempting to start as standby
     ocf_log info "Checking for timeline divergence before demotion"
