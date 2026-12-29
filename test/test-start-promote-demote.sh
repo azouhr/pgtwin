@@ -153,4 +153,10 @@ check "demote and stop: container is stopped last, once" "handover standby-conf 
 check_timeline_divergence() { exit; } # the rest of the demote is not under test
 check "demote only: container is stopped after the record" "handover container-stopped " "$(rm -f "$STORE/stop_file"; order)"
 
+stops() { rm -f "$STORE/order"; (RUNNING=1; pgsql_stop) >/dev/null 2>&1; [ -f "$STORE/order" ] && echo stopped || echo runs; }
+check "stop without PostgreSQL: container is stopped" stopped "$(stops)"
+touch "$STORE/.pgtwin_basebackup_in_progress"
+check "stop during a base backup in the background: container goes on" runs "$(stops)"
+rm -f "$STORE/.pgtwin_basebackup_in_progress"
+
 [ $fail -eq 0 ] && echo "All tests passed" || { echo "$fail test(s) failed"; exit 1; }
