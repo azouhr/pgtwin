@@ -368,8 +368,9 @@ may be promoted only if nobody can have written after it (`promotion_alone_block
 
 Anything else (standby, or primary/sync when it went down) is not eligible: a standby at -INFINITY, promote
 refuses. A former primary/sync that starts alone starts as such a standby (before: `OCF_ERR_CONFIGURED`, which
-blocked the peer's start as well). Once the peer is a member, the data-state comparison decides. If the
-primary/async node never returns: operator override `pgtwin-promote-alone-<rsc>` (transient).
+blocked the peer's start as well). Once the peer is a member and its PostgreSQL answers, the data-state comparison
+decides. A member that does not answer lifts the block only if the CIB records it, and not this node, as not in
+sync (#24). If the primary/async node never returns, or its PostgreSQL does not start: operator override `pgtwin-promote-alone-<rsc>` (transient).
 
 Startup fencing (`no-quorum-policy=ignore`, the pgtwin default) is Pacemaker's; the rule only makes sure that a
 node fenced and rebooted during a partition does not promote itself with older data.

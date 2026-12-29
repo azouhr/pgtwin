@@ -68,5 +68,12 @@ check "min recovery point past the switch point of its timeline -> diverged (778
 FAKE_MINREC=9/EE1D338
 check "min recovery point at the switch point of its timeline -> follows 780" 780 "$(local_effective_timeline)"
 
+# both siblings descend from this node's timeline (last restartpoint still on 732): the newest counts
+rm -f "$PGDATA"/pg_wal/*.history
+printf '732\t2/1051F828\tno recovery target specified\n' > "$PGDATA/pg_wal/000002DD.history"
+printf '732\t2/10523688\tno recovery target specified\n' > "$PGDATA/pg_wal/000002DE.history"
+FAKE_STATE="in archive recovery" FAKE_TLI=732 FAKE_CKPT=2/10400000 FAKE_MINREC=2/10500000 FAKE_MINTLI=732
+check "two siblings descend from this node's timeline -> the newest (734)" 734 "$(local_effective_timeline)"
+
 [ $fail -eq 0 ] && echo "ALL PASSED" || echo "$fail FAILED"
 exit $fail

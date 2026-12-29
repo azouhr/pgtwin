@@ -18,6 +18,27 @@
 
 ### Fixed
 - Called by hand (`crm_resource --force-check`, `ocf-tester`) the agent did not find `.pgpass` and waited for a password.
+- **Rebuilding a standby could block every commit until the copy was complete** (dmkif, #24). The start of the standby also
+  returns when pg_basebackup has only begun; synchronous replication is now enabled only when the standby streams.
+- **A stale standby could be promoted when the old primary came back** (dmkif, #24): the peer was a cluster member, but its
+  PostgreSQL not up yet. The standby now waits until the peer answers. **If PostgreSQL on the peer never starts, there is no
+  primary until the standby is released by hand**: `QUICKSTART.md`, "A node that starts alone". The log says so: "NO PRIMARY",
+  the reason and what to do, after 60 s and then every 5 minutes.
+- **A node whose data had split off stayed FAILED** instead of being rewound (dmkif, #24): a history file of a timeline that
+  does not descend from its own was taken for its future.
+- When pg_rewind fails, the log shows the end of its output, which names the reason; it was cut off after 20 lines.
+- **A promotion that took longer than 60 s could end with two nodes writing on the same timeline** (dmkif, #25): `standby.signal`
+  was removed after the failed promotion, and the next start came up as a primary without any check. Start and promote now
+  wait as long as the timeout of the operation allows; raise `op start timeout` for databases with a long crash recovery.
+- **A diverged old primary never started again** (dmkif, #25) when its minimum recovery point was on a newer timeline than its
+  last checkpoint.
+- **A running primary was restarted when all connections were in use** (dmkif, #25); demote reported it as "already demoted".
+- **A healthy standby was stopped and rebuilt while it replayed its own WAL** (dmkif, #25).
+- **A rebuild was refused although there was room** (dmkif, #25): it needs the size of the data + 10% as free space, not 2.2 times.
+- A foreign process with the PID of an old `postmaster.pid` counted as PostgreSQL, the node was fenced; a left-over
+  `.need_full_resync` blocked the rebuild; the start was slow with many server log files (dmkif, #25).
+- Container mode: at a reboot the handover record was never written, the standby could wait up to 30 s before its promotion
+  (dmkif, #25; lab: 3.0 to 3.5 s without writes).
 
 ## [1.8.9] - 2026-12-28
 
