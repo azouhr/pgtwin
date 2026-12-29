@@ -4346,13 +4346,13 @@ pgsql_start() {
             for leftover in "${PGDATA}"/* "${PGDATA}"/.[!.]*; do
                 [ -e "$leftover" ] || continue
                 case "$(basename "$leftover")" in
-                    postgresql.auto.conf|standby.signal|recovery.signal) ;;
+                    postgresql.auto.conf|standby.signal|recovery.signal|.need_full_resync) ;;
                     *) only_agent_files=false ;;
                 esac
             done
             if [ "$only_agent_files" = "true" ]; then
                 ocf_log warn "PGDATA holds no cluster, only files written by pgtwin ($(ls -A "${PGDATA}" | tr '\n' ' ')) - removing them before pg_basebackup"
-                rm -f "${PGDATA}/postgresql.auto.conf" "${PGDATA}/standby.signal" "${PGDATA}/recovery.signal"
+                rm -f "${PGDATA}/postgresql.auto.conf" "${PGDATA}/standby.signal" "${PGDATA}/recovery.signal" "${PGDATA}/.need_full_resync"
                 file_count=0
             fi
         fi
