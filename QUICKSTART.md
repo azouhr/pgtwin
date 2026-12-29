@@ -764,6 +764,11 @@ sudo crm configure clone postgres-clone postgres-db \
     interleave="true"
 ```
 
+**Large databases**: the `op start timeout` and `op promote timeout` of 120 s in this guide limit how long pgtwin waits
+for PostgreSQL to finish recovery after a crash (the agent keeps 25 s of it as reserve). Set both to more than the
+longest crash recovery you expect, otherwise the start fails and is repeated only after `failure-timeout`. Do not set
+them much higher than needed: while a start is running, Pacemaker waits for it before it does anything else.
+
 **IMPORTANT**: `migration-threshold` and `failure-timeout` are **required**, not optional tuning. They bound how
 often a node whose recovery keeps failing can be retried, and therefore how often it can pull promotion away from
 a healthy primary (see issue #3).

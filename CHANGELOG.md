@@ -27,6 +27,18 @@
 - **A node whose data had split off stayed FAILED** instead of being rewound (dmkif, #24): a history file of a timeline that
   does not descend from its own was taken for its future.
 - When pg_rewind fails, the log shows the end of its output, which names the reason; it was cut off after 20 lines.
+- **Eleven bugs found in a stress test** (dmkif, #25):
+  - **A promotion that took longer than 60 s could end with two primaries on the same timeline.** The promotion now waits as
+    long as its operation timeout allows, and `standby.signal` stays if it fails.
+  - A crash recovery longer than 60 s failed the start and ended in a full rebuild. The start also waits as long as its
+    timeout allows: **large databases need a larger `op start timeout` and `op promote timeout`**, see `QUICKSTART.md`.
+  - A primary without a free connection was reported as standby and restarted, or as already demoted while it still ran.
+  - After a crash the PID in `postmaster.pid` could belong to another process: the stop failed and the node was fenced.
+  - A rebuild asked for 2.2 times the size of the data as free space and was refused from about 31% disk usage; now 1.1 times.
+  - A former primary with split-off data was taken for a follower and never started again.
+  - A healthy standby that still replayed its own WAL was stopped and rebuilt.
+  - A leftover `.need_full_resync` blocked the rebuild; the start checks took very long with many server log files.
+  - Container mode: the handover record was not written at a reboot, the peer could wait up to 30 s.
 
 ## [1.8.9] - 2026-12-28
 
