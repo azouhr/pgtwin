@@ -4816,7 +4816,9 @@ pgsql_stop() {
 
     if ! pgsql_is_running; then
         ocf_log info "PostgreSQL is already stopped"
-        stop_container    # a demote before this stop leaves it running
+        # A demote before this stop leaves the container running. A pg_basebackup
+        # in the background runs in it as well, that one has to go on
+        [ -f "$(dirname "${PGDATA}")/.pgtwin_basebackup_in_progress" ] || stop_container
         return $OCF_SUCCESS
     fi
 

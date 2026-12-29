@@ -43,6 +43,8 @@
   - A healthy standby that still replayed its own WAL was stopped and rebuilt.
   - A leftover `.need_full_resync` blocked the rebuild; the start checks took very long with many server log files.
   - Container mode: the handover record was not written at a reboot, the peer could wait up to 30 s.
+  - Container mode: stopping the resource ended a rebuild that ran in the background, again and again; the standby never came
+    back.
 
 ## [1.8.9] - 2026-12-28
 
