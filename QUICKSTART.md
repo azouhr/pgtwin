@@ -1344,7 +1344,7 @@ other node has and this one lacks (it is rewound or rebuilt when it rejoins).
 |---|---|
 | The primary recorded `<node>` as not in sync ("recorded as not in sync") | `crm_attribute -N <node> -n pgtwin-unsynced-postgres-db -l forever -D` |
 | Variant B: `<node>` restarted while its peer is away and waits for it (`crm_mon`: "partition WITHOUT quorum", `corosync-quorumtool -s`: no `Quorate` flag) | `corosync-cmapctl -s quorum.cancel_wait_for_all u8 1` on `<node>` (corosync 3.1 or later). Pacemaker then fences the peer (still needs a fence confirmation) and starts the resources; pgtwin promotes `<node>` only if it was primary/async, otherwise see the next row |
-| `<node>` is alone and was not primary/async ("This node is alone ...") | `crm_attribute -N <node> -n pgtwin-promote-alone-postgres-db -l reboot -v true` |
+| `<node>` is alone and was not primary/async ("NO PRIMARY: ...") | `crm_attribute -N <node> -n pgtwin-promote-alone-postgres-db -l reboot -v true` |
 | Both nodes up, no primary, the other node has newer data ("Cold start: <other> has the newer data state") | `crm node standby <other>`: the other node stops, `<node>` is promoted; `crm node online <other>` afterwards, it is rewound to `<node>` |
 | A fence is not confirmed (no fence device reaches the other node) | only if the other node is really down: `stonith_admin --confirm <other>` |
 | Both nodes ran as primary after a full partition | before the partition heals, stop the side to discard (`crm cluster stop` there) and start it again only after the heal (started while still cut off, it would be promoted alone again); it is rewound and its commits since the partition are lost. Without this, after the heal the node promoted last stays primary automatically |
@@ -1436,7 +1436,7 @@ only if nobody can have written after it:
   this node (an ordinary failover).
 
 In every other case (it was a standby, or a primary still waiting for its standby) it starts as standby, is no
-promotion candidate and logs "This node is alone ...". As soon as the other node has joined and its PostgreSQL
+promotion candidate and logs "NO PRIMARY: ..." with the reason and what to do. As soon as the other node has joined and its PostgreSQL
 answers, pgtwin compares timeline and WAL position and promotes the node with the newer data. Until then there is
 no primary, also if the other node is back in the cluster but its PostgreSQL does not start (exception: the other
 node is recorded as not in sync, so its data is older). If the node that was primary/async does not come back, or

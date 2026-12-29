@@ -74,5 +74,28 @@ eval "$(extract cluster_run_id)"
 pgrep() { echo $$; }; a=$(cluster_run_id); check "run id is PID and start time" "$$-$(awk '{print $22}' /proc/$$/stat)" "$a"
 pgrep() { return 1; }; check "no pacemakerd -> unknown" unknown "$(cluster_run_id)"
 
+# --- Log: the administrator learns why there is no primary ---
+for f in log_alone_blocked is_uint; do code=$(extract $f); [ -n "$code" ] || { echo "FAIL: $f not found"; exit 1; }; eval "$code"; done
+ocf_log() { echo "$*" >> "$LOG"; }
+pgtwin_write() { cat > "$1"; }
+peer_probe() { echo unreachable; }
+no_promoted_instance_in_cib() { [ -z "$FAKE_PRIMARY" ]; }
+date() { [ "$1" = "+%s" ] && { echo "$NOW"; return; }; command date "$@"; }
+LOG="$(dirname "${PGDATA}")/log"; MARK="$(dirname "${PGDATA}")/.pgtwin_alone_logged"
+run() { : > "$LOG"; NOW=$1; promotion_alone_blocked log; grep -c "NO PRIMARY" "$LOG"; }
+reset; rm -f "$MARK"; FAKE_SILENT=1
+check "alone -> error at once" 3 "$(run 1000)"
+check "alone, 10 s later -> not repeated" 0 "$(run 1010)"
+FAKE_PEER=pg-b
+check "peer back but silent: quiet at first (normal start)" 0 "$(run 1020)"
+check "silent for 70 s -> error, although 'alone' was logged 90 s ago" 3 "$(run 1090)"
+check "names the peer" 1 "$(grep -c 'PostgreSQL on pg-b running' "$LOG")"
+check "again after 100 s -> not repeated" 0 "$(run 1190)"
+check "again after 5 minutes -> repeated" 3 "$(run 1390)"
+touch -d '10 minutes ago' "$MARK"
+check "new incident later: quiet at first" 0 "$(run 9000)"
+FAKE_PRIMARY=1; check "a primary exists -> no such error" 0 "$(run 9100)"
+unset -f date
+
 [ $fail -eq 0 ] && echo "ALL PASSED" || echo "$fail FAILED"
 exit $fail

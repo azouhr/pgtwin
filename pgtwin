@@ -1446,10 +1446,45 @@ note_streamed_as_member() {
     rm -f "$(alone_ok_file)" 2>/dev/null
 }
 
-# True (0) if this node is alone and must not be promoted. Logs the reason (at
-# most every 5 minutes) when $1 = log.
+# log_alone_blocked <this node> [<peer, if it is a cluster member>]
+# Tell the administrator why there is no primary and what to do: at once if the
+# peer is not a member; if it is one, after 60 s, because its PostgreSQL normally
+# answers a few seconds after it joined. Then every 5 minutes; a new reason is
+# logged regardless of the previous one. State file: reason, since, last logged;
+# not refreshed for 2 minutes = an earlier incident.
+log_alone_blocked() {
+    local me="$1" peer="$2" mark now reason="alone" delay=0 f_reason="" since="" logged="" why
+    local rsc="${OCF_RESOURCE_INSTANCE%%:*}"
+    [ -n "$peer" ] && { reason="silent"; delay=60; }
+    mark="$(dirname "${PGDATA}")/.pgtwin_alone_logged"
+    now=$(date +%s)
+    [ -n "$(find "$mark" -mmin -2 2>/dev/null)" ] && read -r f_reason since logged < "$mark"
+    if [ "$f_reason" != "$reason" ] || ! is_uint "$since" || ! is_uint "$logged"; then
+        since=$now; logged=0
+        [ "$reason" = "silent" ] && ocf_log info "Peer ${peer} is a cluster member, its PostgreSQL does not answer yet: this node is not a promotion candidate until the data of both nodes can be compared"
+    fi
+    if [ $((now - since)) -ge $delay ] && [ $((now - logged)) -ge 300 ]; then
+        if [ "$reason" = "alone" ]; then
+            logged=$now
+            ocf_log err "NO PRIMARY: this node is alone (peer not a cluster member) and may miss the last commits of the peer, so it is not promoted"
+            ocf_log err "NO PRIMARY: to resolve, bring the peer back into the cluster; the node with the newer data is then promoted automatically"
+        elif no_promoted_instance_in_cib; then
+            logged=$now
+            why=$(peer_probe "$peer")
+            case "$why" in t|f) why="answers, but not with its timeline and WAL position" ;; esac
+            ocf_log err "NO PRIMARY: peer ${peer} is a cluster member, but its PostgreSQL has given no data state for $((now - since)) s (${why}). This node may miss the last commits of the peer, so it is not promoted"
+            ocf_log err "NO PRIMARY: to resolve, get PostgreSQL on ${peer} running (crm status, PostgreSQL log on ${peer}; is the node in standby? after the repair: crm resource cleanup ${rsc} ${peer}); the node with the newer data is then promoted automatically"
+        fi
+        [ "$logged" = "$now" ] && \
+            ocf_log err "NO PRIMARY: only if the data of the peer is lost for good, promote this node and accept that commits may be missing: crm_attribute -N ${me} -n $(alone_override_attr) -l reboot -v true"
+    fi
+    echo "$reason $since $logged" | pgtwin_write "$mark"
+}
+
+# True (0) if this node is alone and must not be promoted. Logs the reason
+# (log_alone_blocked) when $1 = log.
 promotion_alone_blocked() {
-    local me ov mark peer why="peer not a cluster member"
+    local me ov peer
     [ "${OCF_RESKEY_rep_mode}" = "sync" ] || return 1
     streamed_this_run && return 1
     [ -f "$(alone_ok_file)" ] && return 1
@@ -1464,17 +1499,10 @@ promotion_alone_blocked() {
     if [ -n "$peer" ]; then
         [ -n "$(node_unsynced_since "$peer")" ] && [ -z "$(node_unsynced_since "$me")" ] && return 1
         query_data_state "$(resolve_cluster_node_to_hostname "$peer")" >/dev/null 2>&1 && return 1
-        why="peer ${peer} is a cluster member but gives no data state yet"
     fi
     ov=$(crm_attribute -N "$me" -n "$(alone_override_attr)" -l reboot -G -q 2>/dev/null)
     case "$ov" in true|yes|1) return 1 ;; esac
-    if [ "$1" = "log" ]; then
-        mark="$(dirname "${PGDATA}")/.pgtwin_alone_logged"
-        if [ -z "$(find "$mark" -mmin -5 2>/dev/null)" ]; then
-            ocf_log warn "This node is alone (${why}) and was not primary/async when it went down: not a promotion candidate, the peer may have newer data. It becomes one when the peer answers (data-state comparison) or by the operator: crm_attribute -N ${me} -n $(alone_override_attr) -l reboot -v true"
-            pgtwin_write "$mark" < /dev/null
-        fi
-    fi
+    [ "$1" = "log" ] && log_alone_blocked "$me" "$peer"
     return 0
 }
 
@@ -3607,7 +3635,7 @@ pgsql_monitor() {
             # this a cold start of both nodes can end with no primary at all.
             # (dmkif, fix/cold-start-eligible)
             if no_primary_in_cluster; then
-                ocf_log info "Replication cannot be healthy: no primary exists (peer is a standby, or down with no promoted instance in the CIB); staying eligible for promotion (unless the primary recorded this node as not in sync)"
+                ocf_log info "Replication cannot be healthy: no primary exists (peer is a standby, or down with no promoted instance in the CIB); not counted as a replication failure; whether this node may be promoted is checked separately"
                 ocf_run crm_attribute -N $(get_cluster_node_name) -n postgres-replication-failures -v 0 -l reboot 2>/dev/null
                 cold_start_eligibility || set_promotion_eligibility "eligible"
                 return $OCF_SUCCESS
