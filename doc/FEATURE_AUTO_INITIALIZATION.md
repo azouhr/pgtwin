@@ -45,7 +45,7 @@ psql2:5432:replication:replicator:SecurePassword123
 
 ✅ **Primary node running** and discoverable via Pacemaker
 
-✅ **Sufficient disk space** (at least 2× current primary data size if backup mode enabled)
+✅ **Sufficient disk space** (free: current data size + 10%; in backup mode the old data stays in place and is not counted as free)
 
 ### Optional
 

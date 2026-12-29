@@ -103,6 +103,13 @@ pgdata_postmasters() {
     done
 }
 
+# Is PGDATA the working directory of this process? Yes if that cannot be read.
+pid_works_in_pgdata() {
+    local cwd
+    cwd=$(readlink "/proc/$1/cwd" 2>/dev/null) || return 0
+    [ "$cwd" = "${PGDATA}" ] || [ "$cwd" = "$(readlink -f "${PGDATA}" 2>/dev/null)" ]
+}
+
 # True if the PostgreSQL tool exists where the agent runs it (the container in
 # container mode, the host otherwise)
 # (a path is checked with -x, a name is looked up in PATH)
@@ -2381,7 +2388,6 @@ check_disk_space_for_basebackup() {
     local required_space_mb=0
     local available_space_mb=0
     local actual_disk_usage_mb=0
-    local backup_multiplier=1
 
     ocf_log info "Checking disk space before pg_basebackup (backup_mode=${OCF_RESKEY_backup_before_basebackup})"
 
@@ -2404,18 +2410,11 @@ check_disk_space_for_basebackup() {
         actual_disk_usage_mb=$(estimate_size_from_primary "${primary_host}")
     fi
 
-    # Calculate required space based on backup mode
-    if [ "${OCF_RESKEY_backup_before_basebackup}" = "true" ]; then
-        # Backup mode: need space for old backup + new basebackup
-        backup_multiplier=2
-        required_space_mb=$((actual_disk_usage_mb * backup_multiplier))
-        ocf_log info "Backup mode enabled: require ${backup_multiplier}× disk usage = ${required_space_mb}MB"
-    else
-        # No backup mode: only need space for new basebackup
-        backup_multiplier=1
-        required_space_mb=$((actual_disk_usage_mb * backup_multiplier))
-        ocf_log info "No-backup mode: require ${backup_multiplier}× disk usage = ${required_space_mb}MB"
-    fi
+    # Room for the new copy. The old data is only renamed (backup mode) and stays
+    # where it is: the free space that df reports is already without it. Asking
+    # for twice the size refused every rebuild once PGDATA used about 31% of the
+    # disk, and the standby stayed away until somebody made room.
+    required_space_mb=$actual_disk_usage_mb
 
     # Add safety margin of 10% for WAL growth during basebackup
     local safety_margin_mb=$((required_space_mb / 10))
@@ -2430,7 +2429,7 @@ check_disk_space_for_basebackup() {
         return 1
     fi
 
-    ocf_log info "Disk space check: actual_usage=${actual_disk_usage_mb}MB, multiplier=${backup_multiplier}x, safety=+${safety_margin_mb}MB, required=${required_space_mb}MB, available=${available_space_mb}MB"
+    ocf_log info "Disk space check: actual_usage=${actual_disk_usage_mb}MB, safety=+${safety_margin_mb}MB, required=${required_space_mb}MB, available=${available_space_mb}MB"
 
     if [ "$available_space_mb" -lt "$required_space_mb" ]; then
         ocf_log err "Insufficient disk space for pg_basebackup! Required: ${required_space_mb}MB, Available: ${available_space_mb}MB (backup_mode=${OCF_RESKEY_backup_before_basebackup})"
@@ -2855,7 +2854,10 @@ pgsql_is_running() {
         if [ -f "${PGDATA}/postmaster.pid" ]; then
             PID=$(head -n 1 "${PGDATA}/postmaster.pid")
             if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-                return 0
+                # After a crash the file stays and its PID may belong to any
+                # other process: a postmaster works in its data directory
+                pid_works_in_pgdata "$PID"
+                return $?
             fi
         fi
         return 1
@@ -3487,8 +3489,20 @@ pgsql_monitor() {
     fi
     pgtwin_need REP_CREDS CLUSTER_XML NODE_NAMES PEER ATTRS
 
+    # No answer is not "standby": when all connections are taken, SELECT 1 above
+    # may pass and the next query fail. Reporting a running primary as
+    # unpromoted makes Pacemaker demote it. If PostgreSQL stays without an
+    # answer, the SELECT 1 of the next monitor fails and reports that.
+    if [ -z "${PGLOCAL_AT:-}" ]; then
+        PGLOCAL_RECOVERY=$(sql_local "SELECT pg_is_in_recovery()")
+        if [ -z "$PGLOCAL_RECOVERY" ] && [ "$(controldata_field "Database cluster state")" = "in production" ]; then
+            ocf_log warn "PostgreSQL gave no answer about its role, its control file says primary: checks skipped in this monitor"
+            return $OCF_RUNNING_PROMOTED
+        fi
+    fi
+
     # Check if promoted or unpromoted
-    if [ "${PGLOCAL_RECOVERY:-}" = "f" ] || { [ -z "${PGLOCAL_AT:-}" ] && pgsql_is_promoted; }; then
+    if [ "${PGLOCAL_RECOVERY:-}" = "f" ]; then
         # Rule 2 (doc/DESIGN_STALL_SAFE_SYNC.md): a primary that has no standby
         # and finds the peer as primary on a higher timeline is the stale one
         # (it stalled or was cut off while the peer was promoted). Stop serving
@@ -3658,6 +3672,15 @@ pgsql_monitor() {
             # recovered node automatically becomes eligible without any
             # manual intervention.
             set_promotion_eligibility "ineligible"
+
+            # Not a failure: still replaying the WAL it already has. Stopping it
+            # here starts the replay again, or ends in a needless rebuild
+            if standby_replays_local_wal; then
+                ocf_log info "No WAL receiver yet: this standby still replays the WAL in its own pg_wal, it connects to the primary after that"
+                [ "$(node_attr "$(get_cluster_node_name)" postgres-replication-failures reboot || echo 0)" = "0" ] || \
+                ocf_run crm_attribute -N $(get_cluster_node_name) -n postgres-replication-failures -v 0 -l reboot 2>/dev/null
+                return $OCF_SUCCESS
+            fi
 
             # Replication is unhealthy, increment failure counter
             local failure_count=$(crm_attribute -N $(get_cluster_node_name) -n postgres-replication-failures -G -q -d 0 -l reboot 2>/dev/null || echo "0")
@@ -4013,19 +4036,22 @@ local_effective_timeline() {
         "in archive recovery"|"shut down in recovery")
             min_tli=$(controldata_field "Min recovery ending loc's timeline" "$cd")
             case "$min_tli" in ''|*[!0-9]*) ;; *) [ "$min_tli" -gt "$tli" ] && tli=$min_tli ;; esac
-            # position on the checkpoint timeline (only if the minimum recovery
-            # point has not moved to a newer timeline already)
-            pos=""
-            if [ "$tli" -eq "$cp_tli" ]; then
+            # This node's own timeline and its position on it. The minimum recovery
+            # point can be on a newer timeline than the last checkpoint; PostgreSQL
+            # refuses to follow a timeline that does not contain it ("requested
+            # timeline N does not contain minimum recovery point"), at every start
+            own_tli=$tli
+            minrec=$(lsn_to_int "$(controldata_field "Minimum recovery ending location" "$cd")")
+            if [ "$own_tli" -eq "$cp_tli" ]; then
                 ckpt=$(lsn_to_int "$(controldata_field "Latest checkpoint location" "$cd")")
-                minrec=$(lsn_to_int "$(controldata_field "Minimum recovery ending location" "$cd")")
                 pos=${ckpt:-0}
                 [ -n "$minrec" ] && [ "$minrec" -gt "$pos" ] && pos=$minrec
+            else
+                pos=$minrec
             fi
             # Descent is checked against the timeline of the data, not against the
             # newest file accepted so far: two siblings can both descend from it
             # (then the newest counts, as in PostgreSQL's recovery)
-            own_tli=$tli
             for h in "${PGDATA}"/pg_wal/*.history; do
                 [ -f "$h" ] || continue
                 hex=$(basename "$h" .history)
@@ -4039,9 +4065,9 @@ local_effective_timeline() {
                     continue
                 fi
                 if [ -n "$pos" ]; then
-                    sw=$(lsn_to_int "$(awk -v t="$cp_tli" '$1 == t { print $2; exit }' "$h" 2>/dev/null)")
+                    sw=$(lsn_to_int "$(awk -v t="$own_tli" '$1 == t { print $2; exit }' "$h" 2>/dev/null)")
                     if [ -n "$sw" ] && [ "$pos" -gt "$sw" ]; then
-                        ocf_log warn "Timeline ${n} left timeline ${cp_tli} before this node's position on it: diverged, not following timeline ${n}"
+                        ocf_log warn "Timeline ${n} left timeline ${own_tli} before this node's position on it: diverged, not following timeline ${n}"
                         continue
                     fi
                 fi
@@ -4075,7 +4101,9 @@ STANDBY_SLOT_SQL="SELECT CASE WHEN NOT pg_is_in_recovery() THEN 'primary' WHEN s
 # tell: recycled segments carry future names.
 standby_next_wal_lsn() {
     local lsn cd redo tli out
-    lsn=$(sql_local "SELECT greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())")
+    lsn=$(sql_local "SELECT greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) || CASE WHEN pg_last_wal_receive_lsn() IS NULL THEN ' local' ELSE '' END")
+    # No walreceiver yet since the start: recovery still replays the local pg_wal
+    if [[ "$lsn" == *" local" ]]; then local_wal_end "${lsn% local}"; return $?; fi
     if [[ "$lsn" =~ ^[0-9A-F]+/[0-9A-F]+$ ]]; then echo "$lsn"; return 0; fi
     cd=$(controldata) || return 1
     redo=$(controldata_field "Latest checkpoint's REDO location" "$cd")
@@ -4103,6 +4131,50 @@ standby_next_wal_lsn() {
             echo "$lsn" ;;
         *) return 1 ;;
     esac
+}
+
+# Start of the first segment after position $1 that the local pg_wal does not
+# hold ($1 itself if its own segment is not there). A recycled or preallocated
+# segment has a future name but an old or empty first page: the address in the
+# page header (bytes 8 to 15) must be the one of the segment. The last segment
+# may be incomplete and is then asked for again: standby_wal_missing_on_primary
+# can miss a removal there, the scan of the server log finds it.
+local_wal_end() {
+    local lsn="$1" segsize per_id segno first f addr found
+    [[ "$lsn" =~ ^[0-9A-F]+/[0-9A-F]+$ ]] || return 1
+    segsize=$(controldata_field "Bytes per WAL segment")
+    [[ "$segsize" =~ ^[0-9]+$ ]] && [ "$segsize" -gt 0 ] || return 1
+    per_id=$(( 4294967296 / segsize ))
+    segno=$(( ((16#${lsn%/*} << 32) + 16#${lsn#*/}) / segsize ))
+    first=$segno
+    while :; do
+        found=false
+        for f in "${PGDATA}/pg_wal/"????????"$(printf '%08X%08X' $(( segno / per_id )) $(( segno % per_id )))"; do
+            [ -f "$f" ] || continue
+            addr=$(od -An -t u8 -j 8 -N 8 "$f" 2>/dev/null | tr -d ' ')
+            [ "$addr" = "$(( segno * segsize ))" ] && found=true
+        done
+        [ "$found" = "true" ] || break
+        segno=$(( segno + 1 ))
+    done
+    if [ "$segno" -eq "$first" ]; then echo "$lsn"; return 0; fi
+    printf '%X/%X\n' $(( (segno * segsize) >> 32 )) $(( (segno * segsize) & 0xFFFFFFFF ))
+}
+
+# Returns 0 if a standby without a walreceiver replays WAL it already has:
+# PostgreSQL connects to the primary only after the end of the local pg_wal.
+# Only for a node the primary recorded as not in sync, then no commit waits for
+# it. The replay position must have moved since the last call.
+standby_replays_local_wal() {
+    local mark cur old
+    [ -n "$(node_attr "$(get_cluster_node_name)" "$(unsynced_attr)" forever)" ] || return 1
+    [ -z "$(sql_local "SELECT status FROM pg_stat_wal_receiver")" ] || return 1
+    mark="$(dirname "${PGDATA}")/.pgtwin_replay_position"
+    cur=$(sql_local "SELECT pg_last_wal_replay_lsn()")
+    [ -n "$cur" ] || return 1
+    old=$(cat "$mark" 2>/dev/null)
+    echo "$cur" | pgtwin_write "$mark"
+    [ "$cur" != "$old" ]
 }
 
 # Returns 0 if the WAL segment this standby asks the primary for next is no
@@ -4167,7 +4239,7 @@ snapshot_pg_logs() {
 # Print the server log text written since snapshot_pg_logs() (all log files)
 # plus the postmaster's stderr log of this start attempt.
 new_pg_log_text() {
-    local snap="$1" startlog="$2" logdir f old size
+    local snap="$1" startlog="$2" logdir f from
     # stderr of the postmaster: the only log when logging_collector is off
     # (truncated before every attempt, so it holds this attempt only)
     [ -s "$startlog" ] && cat "$startlog"
@@ -4182,17 +4254,15 @@ new_pg_log_text() {
     fi
     logdir=$(get_pg_log_directory)
     [ -n "$logdir" ] && [ -d "$logdir" ] || return 0
-    for f in "$logdir"/*; do
-        [ -f "$f" ] || continue
-        old=$(awk -v f="$f" '{ if (substr($0, index($0, " ") + 1) == f) { print $1; exit } }' "$snap")
-        size=$(stat -c %s "$f")
-        if ! is_uint "$old"; then
-            old=0                       # file created by this attempt
-        elif [ "$size" -le "$old" ]; then
-            continue                    # nothing new written
-        fi
-        tail -c +$((old + 1)) "$f"
-    done
+    [ -r "$snap" ] || snap=/dev/null
+    # one comparison for all files: some processes per file made one call take
+    # 15 s with 1800 rotated files, and the end of a start was missed.
+    # Files that are not in the snapshot were created by this attempt
+    find "$logdir" -mindepth 1 -maxdepth 1 -type f -printf '%s %p\n' 2>/dev/null | \
+        awk '{ f = substr($0, index($0, " ") + 1) }
+             step == 1 { old[f] = $1; next }
+             $1 + 0 > old[f] + 0 { print old[f] + 1, f }' step=1 "$snap" step=2 - | \
+        while read -r from f; do tail -c "+${from}" "$f"; done
 }
 
 standby_start_failed_for_missing_wal() {
@@ -4214,6 +4284,44 @@ standby_start_stuck_at_invalid_wal() {
         sed -E 's/.* at ([0-9A-F]+\/[0-9A-F]+)$/\1/' | sort | uniq -c | awk '$1 >= 3 { found = 1 } END { exit !found }'
 }
 
+# Seconds the running operation has left, less a reserve of 25 s for its end.
+# SECONDS counts from the start of the agent, which is one operation.
+op_seconds_left() {
+    echo $(( ${OCF_RESKEY_CRM_meta_timeout:-120000} / 1000 - SECONDS - 25 ))
+}
+
+# First wait of pg_ctl: 60 s, less if the operation has less time left
+start_wait_first() {
+    local left
+    left=$(op_seconds_left)
+    [ "$left" -gt 60 ] && left=60
+    [ "$left" -lt 10 ] && left=10
+    echo "$left"
+}
+
+# Recovery after a crash can take longer than the first wait. Keep waiting while
+# the postmaster lives and the operation has time left. A standby whose WAL is
+# gone, or which fails at the same position again and again, never gets ready.
+wait_for_recovery() {
+    local next_check=0
+    ocf_log info "PostgreSQL is still in recovery, waiting up to $(op_seconds_left) s more (timeout of the start operation)"
+    while [ "$(op_seconds_left)" -gt 0 ]; do
+        pgsql_is_running || return 1
+        [ -n "$(sql_local "SELECT 1")" ] && return 0
+        if [ -f "${PGDATA}/standby.signal" ] && [ "$SECONDS" -ge "$next_check" ]; then
+            next_check=$(( SECONDS + 15 ))
+            standby_wal_missing_on_primary && return 1
+            standby_start_failed_for_missing_wal "$1" "$2" && return 1
+            standby_start_stuck_at_invalid_wal "$1" "$2" && return 1
+        fi
+        sleep 2
+    done
+    # the checks above take time: one last look
+    [ -n "$(sql_local "SELECT 1")" ] && return 0
+    ocf_log err "Recovery did not finish within the timeout of the start operation; raise it (op start timeout) to the longest crash recovery you expect"
+    return 1
+}
+
 pgsql_start() {
     local rc
 
@@ -4233,6 +4341,13 @@ pgsql_start() {
     if [ -n "${foreign_pm% }" ]; then
         ocf_exit_reason "A postmaster runs on ${PGDATA} (host PID ${foreign_pm% }) outside of what container_mode=${OCF_RESKEY_container_mode} looks at; stop it first (change container_mode only while the resource is stopped)"
         return $OCF_ERR_GENERIC
+    fi
+
+    # postmaster.pid of a crash whose PID now belongs to another process:
+    # PostgreSQL would refuse to start if that one runs as the same user
+    if ! container_mode_on && [ -f "${PGDATA}/postmaster.pid" ]; then
+        ocf_log info "Removing the postmaster.pid of an earlier crash (no postmaster runs on ${PGDATA})"
+        rm -f "${PGDATA}/postmaster.pid"
     fi
 
     # Check if basebackup is in progress from previous start attempt
@@ -4317,13 +4432,13 @@ pgsql_start() {
             for leftover in "${PGDATA}"/* "${PGDATA}"/.[!.]*; do
                 [ -e "$leftover" ] || continue
                 case "$(basename "$leftover")" in
-                    postgresql.auto.conf|standby.signal|recovery.signal) ;;
+                    postgresql.auto.conf|standby.signal|recovery.signal|.need_full_resync) ;;
                     *) only_agent_files=false ;;
                 esac
             done
             if [ "$only_agent_files" = "true" ]; then
                 ocf_log warn "PGDATA holds no cluster, only files written by pgtwin ($(ls -A "${PGDATA}" | tr '\n' ' ')) - removing them before pg_basebackup"
-                rm -f "${PGDATA}/postgresql.auto.conf" "${PGDATA}/standby.signal" "${PGDATA}/recovery.signal"
+                rm -f "${PGDATA}/postgresql.auto.conf" "${PGDATA}/standby.signal" "${PGDATA}/recovery.signal" "${PGDATA}/.need_full_resync"
                 file_count=0
             fi
         fi
@@ -4607,8 +4722,13 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
     pgtwin_chown_pguser "$start_log" 2>/dev/null
     local pg_ctl_out
     pg_ctl_out=$(pgtwin_mktemp pg_ctl_start) || pg_ctl_out=/dev/null
-    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t 60 start" >"${pg_ctl_out}" 2>&1
+    # Recovery after a crash can take minutes: wait_for_recovery goes on as long
+    # as the operation allows (its timeout in the cluster configuration)
+    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t $(start_wait_first) start" >"${pg_ctl_out}" 2>&1
     rc=$?
+    if [ $rc -ne 0 ] && grep -q 'did not start in time' "${pg_ctl_out}" 2>/dev/null; then
+        wait_for_recovery "$log_snapshot" "$start_log" && rc=0
+    fi
     if [ $rc -ne 0 ]; then
         # pg_ctl's own errors (before the server writes to the start log)
         ocf_log err "pg_ctl start failed (rc=${rc}): $(grep -v '^waiting for server' "${pg_ctl_out}" | tail -n 3 | tr '\n' ' ')"
@@ -4685,6 +4805,7 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
 
 # Container mode: stop and remove the container after PostgreSQL has stopped
 stop_container() {
+    [ "${PGTWIN_KEEP_CONTAINER:-false}" = "true" ] && return 0
     container_mode_on && type pgtwin_container_stop >/dev/null 2>&1 || return 0
     ocf_log info "Stopping container"
     pgtwin_container_stop
@@ -4695,6 +4816,7 @@ pgsql_stop() {
 
     if ! pgsql_is_running; then
         ocf_log info "PostgreSQL is already stopped"
+        stop_container    # a demote before this stop leaves it running
         return $OCF_SUCCESS
     fi
 
@@ -5221,16 +5343,18 @@ pgsql_promote() {
 
     # Promote using pg_ctl (it will remove standby.signal automatically)
     # Note: Do NOT manually remove standby.signal - pg_ctl promote handles it
-    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} promote" >/dev/null 2>&1
+    # Replay of WAL already received can take longer than the 60 s of pg_ctl
+    local promote_wait
+    promote_wait=$(op_seconds_left)
+    [ "$promote_wait" -ge 10 ] || promote_wait=10
+    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -w -t ${promote_wait} promote" >/dev/null 2>&1
     rc=$?
 
     if [ $rc -ne 0 ]; then
         ocf_log err "Failed to promote PostgreSQL (rc=$rc)"
-        # Check if standby.signal still exists (shouldn't happen but handle edge case)
-        if [ -f "${PGDATA}/standby.signal" ]; then
-            ocf_log info "standby.signal still exists, removing it manually"
-            rm -f "${PGDATA}/standby.signal"
-        fi
+        # Keep standby.signal: without it the next start would come up as a
+        # primary on the old timeline, without the checks of a promotion.
+        # PostgreSQL removes the file itself when the promotion completes.
         return $OCF_ERR_GENERIC
     fi
 
@@ -5345,9 +5469,20 @@ pgsql_demote() {
 
     rep_user=$(get_replication_user)
 
-    if ! pgsql_is_promoted; then
-        ocf_log info "PostgreSQL is already demoted"
+    if ! pgsql_is_running; then
+        ocf_log info "PostgreSQL is already demoted (not running)"
         return $OCF_SUCCESS
+    fi
+    # No answer is not "standby": a primary that hangs or has no free
+    # connection must not be reported as demoted while it still runs
+    local in_recovery
+    in_recovery=$(sql_local "SELECT pg_is_in_recovery()")
+    if [ "$in_recovery" != "f" ]; then
+        if [ "$in_recovery" = "t" ] || [ "$(controldata_field "Database cluster state")" != "in production" ]; then
+            ocf_log info "PostgreSQL is already demoted"
+            return $OCF_SUCCESS
+        fi
+        ocf_log warn "PostgreSQL does not answer, but its control file says primary: demoting it"
     fi
 
     ocf_log info "Demoting PostgreSQL to standby"
@@ -5476,9 +5611,14 @@ pgsql_demote() {
     # (tickle_record), while PostgreSQL still holds them
     [ "$peer_streaming" = "true" ] && tickle_record
 
-    # Stop PostgreSQL
+    # Stop PostgreSQL. The container stays: the handover record and the standby
+    # configuration are written through it, and while the node shuts down
+    # systemd refuses to start it again. Without the record the peer waited up
+    # to 30 s for the data state of this node.
+    local PGTWIN_KEEP_CONTAINER=true
     pgsql_stop
     rc=$?
+    PGTWIN_KEEP_CONTAINER=false
     if [ $rc -ne 0 ]; then
         return $rc
     fi
@@ -5499,6 +5639,7 @@ pgsql_demote() {
         return $OCF_SUCCESS
     fi
     rm -f "$stop_file" 2>/dev/null
+    stop_container    # the next command starts it, with a new image if there is one
 
     # v1.7.0: Check for timeline divergence before attempting to start as standby
     ocf_log info "Checking for timeline divergence before demotion"
