@@ -1351,8 +1351,8 @@ other node has and this one lacks (it is rewound or rebuilt when it rejoins).
 | Variant B: `<node>` restarted while its peer is away and waits for it (`crm_mon`: "partition WITHOUT quorum", `corosync-quorumtool -s`: no `Quorate` flag) | `corosync-cmapctl -s quorum.cancel_wait_for_all u8 1` on `<node>` (corosync 3.1 or later). Pacemaker then fences the peer (still needs a fence confirmation) and starts the resources; pgtwin promotes `<node>` only if it was primary/async, otherwise see the next row |
 | `<node>` is alone and was not primary/async ("NO PRIMARY: ...") | `crm_attribute -N <node> -n pgtwin-promote-alone-postgres-db -l reboot -v true` |
 | Both nodes up, no primary, the other node has newer data ("Cold start: <other> has the newer data state") | `crm node standby <other>`: the other node stops, `<node>` is promoted; `crm node online <other>` afterwards, it is rewound to `<node>` |
-| A fence is not confirmed (no fence device reaches the other node) | only if the other node is really down: `stonith_admin --confirm <other>` |
-| Both nodes ran as primary after a full partition | before the partition heals, stop the side to discard (`crm cluster stop` there) and start it again only after the heal (started while still cut off, it would be promoted alone again); it is rewound and its commits since the partition are lost. Without this, after the heal the node promoted last stays primary automatically |
+| A fence is not confirmed (no fence device reaches the other node) | only if the other node is really down: `stonith_admin --confirm <other>`. If it is alive but cut off: "Connection cut, both sides alive" below |
+| Both nodes ran as primary after a full partition | before the partition heals, stop the side to discard (`crm cluster stop` there; if that hangs because a fence is open, `poweroff -f`) and start it again only after the heal (started while still cut off, it would be promoted alone again); it is rewound and its commits since the partition are lost. Without this, after the heal the node promoted last stays primary automatically |
 | Alone without gateway (`isolation_action=demote`, "Alone without gateway") | restore the gateway, or `crm resource param postgres-db set isolation_action none` |
 
 Two rows can apply at once: a standby whose cluster was stopped while the primary went on is often "recorded as not in
@@ -1427,6 +1427,35 @@ Both rely on the ping resource. **Two data centres in which the services should 
 partition need a redundant gateway setup**: every side must reach a gateway of its own (for example one per data
 centre, both in the ping resource's `host_list`). A single gateway that lives in one data centre makes the other
 side look cut off: with `isolation_action=demote` it gives up, without it both sides run as primary.
+
+### Connection cut, both sides alive: choosing the side by hand
+
+Without `fence_pgtwin`, or while it does not confirm, nothing fails over when the connection between two sites is cut
+and no fence device reaches the other one. The primary waits for its standby, no write is acknowledged, and an
+operator decides which side goes on:
+
+1. **Power off every node of the side that is given up**: `poweroff -f` on the node, or by BMC, hypervisor or somebody on
+   site. A normal shutdown is not enough, see below.
+2. **On one node of the side that goes on**, once for each node powered off: `stonith_admin --confirm <node>`. If this side
+   has the standby, it is promoted.
+3. **When the connection is back**, power the nodes on again. They join as standby.
+
+If the other side cannot be reached at first, the confirm may come before the power-off, but only if nobody confirms on
+the other side as well (otherwise both run as primary). **The nodes must be off before the connection returns.** Do not
+power them on earlier.
+
+Why off and not just stopped or left waiting: a confirm counts only on the side where it is given. The other side does not
+know about it, keeps trying to fence, and succeeds as soon as the connection is back. Lab (2026-12-29, two hosts, two
+pairs, tunnel between them cut):
+
+| Side that is given up | After the connection was back |
+|---|---|
+| powered off before the confirm | both pairs in sync after 31 s, no acknowledged row missing |
+| powered off after the confirm, before the reconnect | both pairs in sync within 90 s, no acknowledged row missing |
+| left running | it fenced both new primaries; on one pair the old primary stayed, and 430 acknowledged commits were left only in the copy ("Rows kept after a split brain") |
+| `crm cluster stop` | PostgreSQL stopped, but Pacemaker did not finish while the fence was open (over 90 s), then rebooted both new primaries |
+
+From the confirm until the new primary ran it took 5 to 35 s.
 
 ### A node that starts alone
 

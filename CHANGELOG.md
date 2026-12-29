@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Documentation
+- `QUICKSTART.md`, "Connection cut, both sides alive": how an operator chooses the side that goes on. The other side must be
+  powered off before the connection returns; left running or only stopped, it fenced the new primary (lab).
+
 ### Fixed (container mode)
 - **A reboot of the primary was an outage until the node was back.** systemd killed the container at the same moment it
   asked Pacemaker to stop: PostgreSQL died without a clean shutdown, and the standby, which cannot know whether it has
