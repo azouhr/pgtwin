@@ -3645,6 +3645,15 @@ pgsql_monitor() {
             # manual intervention.
             set_promotion_eligibility "ineligible"
 
+            # Not a failure: still replaying the WAL it already has. Stopping it
+            # here starts the replay again, or ends in a needless rebuild
+            if standby_replays_local_wal; then
+                ocf_log info "No WAL receiver yet: this standby still replays the WAL in its own pg_wal, it connects to the primary after that"
+                [ "$(node_attr "$(get_cluster_node_name)" postgres-replication-failures reboot || echo 0)" = "0" ] || \
+                ocf_run crm_attribute -N $(get_cluster_node_name) -n postgres-replication-failures -v 0 -l reboot 2>/dev/null
+                return $OCF_SUCCESS
+            fi
+
             # Replication is unhealthy, increment failure counter
             local failure_count=$(crm_attribute -N $(get_cluster_node_name) -n postgres-replication-failures -G -q -d 0 -l reboot 2>/dev/null || echo "0")
             is_uint "$failure_count" || failure_count=0
@@ -4061,7 +4070,9 @@ STANDBY_SLOT_SQL="SELECT CASE WHEN NOT pg_is_in_recovery() THEN 'primary' WHEN s
 # tell: recycled segments carry future names.
 standby_next_wal_lsn() {
     local lsn cd redo tli out
-    lsn=$(sql_local "SELECT greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())")
+    lsn=$(sql_local "SELECT greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) || CASE WHEN pg_last_wal_receive_lsn() IS NULL THEN ' local' ELSE '' END")
+    # No walreceiver yet since the start: recovery still replays the local pg_wal
+    if [[ "$lsn" == *" local" ]]; then local_wal_end "${lsn% local}"; return $?; fi
     if [[ "$lsn" =~ ^[0-9A-F]+/[0-9A-F]+$ ]]; then echo "$lsn"; return 0; fi
     cd=$(controldata) || return 1
     redo=$(controldata_field "Latest checkpoint's REDO location" "$cd")
@@ -4089,6 +4100,50 @@ standby_next_wal_lsn() {
             echo "$lsn" ;;
         *) return 1 ;;
     esac
+}
+
+# Start of the first segment after position $1 that the local pg_wal does not
+# hold ($1 itself if its own segment is not there). A recycled or preallocated
+# segment has a future name but an old or empty first page: the address in the
+# page header (bytes 8 to 15) must be the one of the segment. The last segment
+# may be incomplete and is then asked for again: standby_wal_missing_on_primary
+# can miss a removal there, the scan of the server log finds it.
+local_wal_end() {
+    local lsn="$1" segsize per_id segno first f addr found
+    [[ "$lsn" =~ ^[0-9A-F]+/[0-9A-F]+$ ]] || return 1
+    segsize=$(controldata_field "Bytes per WAL segment")
+    [[ "$segsize" =~ ^[0-9]+$ ]] && [ "$segsize" -gt 0 ] || return 1
+    per_id=$(( 4294967296 / segsize ))
+    segno=$(( ((16#${lsn%/*} << 32) + 16#${lsn#*/}) / segsize ))
+    first=$segno
+    while :; do
+        found=false
+        for f in "${PGDATA}/pg_wal/"????????"$(printf '%08X%08X' $(( segno / per_id )) $(( segno % per_id )))"; do
+            [ -f "$f" ] || continue
+            addr=$(od -An -t u8 -j 8 -N 8 "$f" 2>/dev/null | tr -d ' ')
+            [ "$addr" = "$(( segno * segsize ))" ] && found=true
+        done
+        [ "$found" = "true" ] || break
+        segno=$(( segno + 1 ))
+    done
+    if [ "$segno" -eq "$first" ]; then echo "$lsn"; return 0; fi
+    printf '%X/%X\n' $(( (segno * segsize) >> 32 )) $(( (segno * segsize) & 0xFFFFFFFF ))
+}
+
+# Returns 0 if a standby without a walreceiver replays WAL it already has:
+# PostgreSQL connects to the primary only after the end of the local pg_wal.
+# Only for a node the primary recorded as not in sync, then no commit waits for
+# it. The replay position must have moved since the last call.
+standby_replays_local_wal() {
+    local mark cur old
+    [ -n "$(node_attr "$(get_cluster_node_name)" "$(unsynced_attr)" forever)" ] || return 1
+    [ -z "$(sql_local "SELECT status FROM pg_stat_wal_receiver")" ] || return 1
+    mark="$(dirname "${PGDATA}")/.pgtwin_replay_position"
+    cur=$(sql_local "SELECT pg_last_wal_replay_lsn()")
+    [ -n "$cur" ] || return 1
+    old=$(cat "$mark" 2>/dev/null)
+    echo "$cur" | pgtwin_write "$mark"
+    [ "$cur" != "$old" ]
 }
 
 # Returns 0 if the WAL segment this standby asks the primary for next is no
