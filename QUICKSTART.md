@@ -998,9 +998,9 @@ or a slow disk that is most of the time without writes. A small second resource 
 Pacemaker stops it before the VIP, and its stop runs a `CHECKPOINT` while clients can still write. The database stays
 promoted meanwhile. It works for `crm resource move`, `crm node standby` and a cluster stop on the primary.
 
-To stop the cluster on the primary use `crm cluster stop`. With `systemctl stop pacemaker` Corosync goes on: the other node
-still counts as a member that does not answer, and the standby waits about 30 s for it before it takes over (lab: 33-34 s
-without writes instead of 5-10 s, with and without this resource).
+To stop the cluster on the primary use `crm cluster stop`. If only Pacemaker stops (`systemctl stop pacemaker`), Corosync
+goes on and the other node still counts as a member. The standby takes over just as fast (lab: 8-9 s without writes); up
+to 1.8.9 it waited about 30 s for an answer of the old primary first.
 
 **Install the new pgtwin on all cluster nodes first.** An older pgtwin does not know `mode` and would take this resource
 for a second database.

@@ -1190,29 +1190,44 @@ clear_peer_unsynced_after_clean_stop() {
 # written at once when created during the demote).
 handover_attr() { echo "pgtwin-handover-lsn-${OCF_RESOURCE_INSTANCE%%:*}"; }
 
-# Print the handover record of a node (empty if none)
+# A copy of the record, kept as an attribute of the peer. attrd drops all
+# attributes of a node whose Pacemaker leaves. If only Pacemaker stops there,
+# Corosync still lists the node as a member, and without the record the standby
+# waited 28 s for the data state of a node that was gone.
+handover_copy_attr() { echo "pgtwin-handover-peer-${OCF_RESOURCE_INSTANCE%%:*}"; }
+
+# Print the handover record of a node (empty if none): handover_get <node>
+# [<attribute>]
 handover_get() {
-    attrd_updater -Q -n "$(handover_attr)" -N "$1" 2>/dev/null | sed -n 's/.* value="\([^"]*\)".*/\1/p' | head -1
+    attrd_updater -Q -n "${2:-$(handover_attr)}" -N "$1" 2>/dev/null | sed -n 's/.* value="\([^"]*\)".*/\1/p' | head -1
 }
 
-# Remove the handover record of this node, if it has one. Returns 1 if a record
-# may still exist (attrd did not answer or kept it).
+# Remove the handover record of this node and its copy on the peer, if there is
+# one. Returns 1 if a record may still exist (attrd did not answer or kept it).
 handover_clear_own() {
-    local me out i
+    local peer rc=0
     command -v attrd_updater >/dev/null 2>&1 || return 0
-    me=$(get_cluster_node_name)
-    if ! out=$(attrd_updater -Q -n "$(handover_attr)" -N "$me" 2>&1); then
+    handover_clear "$(get_cluster_node_name)" "$(handover_attr)" || rc=1
+    peer=$(pgtwin_peer)
+    [ -z "$peer" ] || handover_clear "$peer" "$(handover_copy_attr)" || rc=1
+    return $rc
+}
+
+# handover_clear <node> <attribute>
+handover_clear() {
+    local node="$1" attr="$2" out i
+    if ! out=$(attrd_updater -Q -n "$attr" -N "$node" 2>&1); then
         echo "$out" | grep -q 'does not exist' && return 0
         ocf_log warn "handover: cannot query attrd for the handover record of this node: ${out}"
         return 1
     fi
     [ -n "$(echo "$out" | sed -n 's/.* value="\([^"]*\)".*/\1/p' | head -1)" ] || return 0
-    attrd_updater -p -n "$(handover_attr)" -D >/dev/null 2>&1
+    attrd_updater -p -n "$attr" -N "$node" -D >/dev/null 2>&1
     for i in 1 2 3 4 5 6 7 8 9 10; do
-        [ -z "$(handover_get "$me")" ] && return 0
+        [ -z "$(handover_get "$node" "$attr")" ] && return 0
         sleep 0.1
     done
-    ocf_log err "handover: the handover record of this node could not be removed ($(handover_attr))"
+    ocf_log err "handover: the handover record of this node could not be removed (${attr} on ${node})"
     return 1
 }
 
@@ -1222,7 +1237,7 @@ handover_clear_own() {
 HANDOVER_MAX_AGE=120
 
 handover_publish() {
-    local cd tli ckpt me value i
+    local cd tli ckpt me peer value i
     command -v attrd_updater >/dev/null 2>&1 || return 1
     cd=$(controldata)
     if [ "$(controldata_field "Database cluster state" "$cd")" != "shut down" ]; then
@@ -1235,6 +1250,9 @@ handover_publish() {
     case "$tli" in ""|*[!0-9]*) return 1 ;; esac
     me=$(get_cluster_node_name)
     value="${tli}:${ckpt}:$(date +%s)"
+    # The copy first: attrd delivers in order, so it is there once the record is
+    peer=$(pgtwin_peer)
+    [ -z "$peer" ] || attrd_updater -p -n "$(handover_copy_attr)" -N "$peer" -U "$value" >/dev/null 2>&1
     attrd_updater -p -n "$(handover_attr)" -U "$value" >/dev/null 2>&1
     for i in 1 2 3 4 5 6 7 8 9 10; do
         if [ "$(handover_get "$me")" = "$value" ]; then
@@ -1256,6 +1274,8 @@ handover_complete() {
     peer=$(pgtwin_peer)
     [ -n "$peer" ] || return 1
     rec=$(handover_get "$peer")
+    # Pacemaker on the peer is gone already: the copy it left on this node
+    [ -n "$rec" ] || rec=$(handover_get "$(get_cluster_node_name)" "$(handover_copy_attr)")
     [ -n "$rec" ] || return 1
     # timeline:checkpoint:time of the shutdown
     tli=${rec%%:*}; rec=${rec#*:}; ckpt=${rec%%:*}; at=${rec#*:}

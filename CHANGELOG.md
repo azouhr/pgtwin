@@ -27,6 +27,9 @@
 - Existing containers get the new settings with the next stop and start of PostgreSQL.
 
 ### Fixed
+- **Stopping only Pacemaker on the primary took 34 s without writes** (lab, now 7.7 and 8.7 s). The record of the clean
+  shutdown went away together with Pacemaker on that node, while Corosync still listed it as a member, so the standby
+  waited 28 s for its answer. The old primary now also leaves a copy of the record on the peer; the checks are the same.
 - Called by hand (`crm_resource --force-check`, `ocf-tester`) the agent did not find `.pgpass` and waited for a password.
 - **Rebuilding a standby could block every commit until the copy was complete** (dmkif, #24). The start of the standby also
   returns when pg_basebackup has only begun; synchronous replication is now enabled only when the standby streams.
