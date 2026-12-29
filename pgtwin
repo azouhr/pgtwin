@@ -4141,7 +4141,7 @@ snapshot_pg_logs() {
 # Print the server log text written since snapshot_pg_logs() (all log files)
 # plus the postmaster's stderr log of this start attempt.
 new_pg_log_text() {
-    local snap="$1" startlog="$2" logdir f old size
+    local snap="$1" startlog="$2" logdir f from
     # stderr of the postmaster: the only log when logging_collector is off
     # (truncated before every attempt, so it holds this attempt only)
     [ -s "$startlog" ] && cat "$startlog"
@@ -4156,17 +4156,15 @@ new_pg_log_text() {
     fi
     logdir=$(get_pg_log_directory)
     [ -n "$logdir" ] && [ -d "$logdir" ] || return 0
-    for f in "$logdir"/*; do
-        [ -f "$f" ] || continue
-        old=$(awk -v f="$f" '{ if (substr($0, index($0, " ") + 1) == f) { print $1; exit } }' "$snap")
-        size=$(stat -c %s "$f")
-        if ! is_uint "$old"; then
-            old=0                       # file created by this attempt
-        elif [ "$size" -le "$old" ]; then
-            continue                    # nothing new written
-        fi
-        tail -c +$((old + 1)) "$f"
-    done
+    [ -r "$snap" ] || snap=/dev/null
+    # one comparison for all files: some processes per file made one call take
+    # 15 s with 1800 rotated files, and the end of a start was missed.
+    # Files that are not in the snapshot were created by this attempt
+    find "$logdir" -mindepth 1 -maxdepth 1 -type f -printf '%s %p\n' 2>/dev/null | \
+        awk '{ f = substr($0, index($0, " ") + 1) }
+             step == 1 { old[f] = $1; next }
+             $1 + 0 > old[f] + 0 { print old[f] + 1, f }' step=1 "$snap" step=2 - | \
+        while read -r from f; do tail -c "+${from}" "$f"; done
 }
 
 standby_start_failed_for_missing_wal() {
