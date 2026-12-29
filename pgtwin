@@ -3977,7 +3977,7 @@ local_cluster_state() {
 # when its walreceiver fetched the new history file later.
 # A primary (or a crashed primary) keeps its checkpoint timeline.
 local_effective_timeline() {
-    local cd tli cp_tli state min_tli h hex n pos ckpt minrec sw
+    local cd tli cp_tli own_tli state min_tli h hex n pos ckpt minrec sw
     cd=$(controldata)
     tli=$(controldata_field "Latest checkpoint's TimeLineID" "$cd")
     case "$tli" in ''|*[!0-9]*) return 1 ;; esac
@@ -3987,14 +3987,18 @@ local_effective_timeline() {
         "in archive recovery"|"shut down in recovery")
             min_tli=$(controldata_field "Min recovery ending loc's timeline" "$cd")
             case "$min_tli" in ''|*[!0-9]*) ;; *) [ "$min_tli" -gt "$tli" ] && tli=$min_tli ;; esac
-            # position on the checkpoint timeline (only if the minimum recovery
-            # point has not moved to a newer timeline already)
-            pos=""
-            if [ "$tli" -eq "$cp_tli" ]; then
+            # This node's own timeline and its position on it. The minimum recovery
+            # point can be on a newer timeline than the last checkpoint; PostgreSQL
+            # refuses to follow a timeline that does not contain it ("requested
+            # timeline N does not contain minimum recovery point"), at every start
+            own_tli=$tli
+            minrec=$(lsn_to_int "$(controldata_field "Minimum recovery ending location" "$cd")")
+            if [ "$own_tli" -eq "$cp_tli" ]; then
                 ckpt=$(lsn_to_int "$(controldata_field "Latest checkpoint location" "$cd")")
-                minrec=$(lsn_to_int "$(controldata_field "Minimum recovery ending location" "$cd")")
                 pos=${ckpt:-0}
                 [ -n "$minrec" ] && [ "$minrec" -gt "$pos" ] && pos=$minrec
+            else
+                pos=$minrec
             fi
             for h in "${PGDATA}"/pg_wal/*.history; do
                 [ -f "$h" ] || continue
@@ -4009,9 +4013,9 @@ local_effective_timeline() {
                     continue
                 fi
                 if [ -n "$pos" ]; then
-                    sw=$(lsn_to_int "$(awk -v t="$cp_tli" '$1 == t { print $2; exit }' "$h" 2>/dev/null)")
+                    sw=$(lsn_to_int "$(awk -v t="$own_tli" '$1 == t { print $2; exit }' "$h" 2>/dev/null)")
                     if [ -n "$sw" ] && [ "$pos" -gt "$sw" ]; then
-                        ocf_log warn "Timeline ${n} left timeline ${cp_tli} before this node's position on it: diverged, not following timeline ${n}"
+                        ocf_log warn "Timeline ${n} left timeline ${own_tli} before this node's position on it: diverged, not following timeline ${n}"
                         continue
                     fi
                 fi

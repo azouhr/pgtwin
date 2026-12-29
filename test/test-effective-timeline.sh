@@ -58,5 +58,15 @@ printf '731\t2/104E9268\tno recovery target specified\n\n732\t2/10523688\tno rec
 FAKE_STATE="shut down in recovery" FAKE_TLI=733 FAKE_CKPT=2/1051F968 FAKE_MINREC=2/1051F9E0 FAKE_MINTLI=733
 check "sibling timeline -> stays on its own (733)" 733 "$(local_effective_timeline)"
 
+# lab 2026-12-28 (random faults): the last checkpoint is still on 777, the minimum recovery point already on 778
+# and past the point where 779 left 778: PostgreSQL refuses to follow 779 ("requested timeline 780 does not
+# contain minimum recovery point 9/EFFF7A8 on timeline 778")
+rm -f "$PGDATA"/pg_wal/*.history
+printf '777\t9/D5D5B0\tno recovery target specified\n\n778\t9/EE1D338\tno recovery target specified\n\n779\t9/17F1AC90\tno recovery target specified\n' > "$PGDATA/pg_wal/0000030C.history"
+FAKE_STATE="shut down in recovery" FAKE_TLI=777 FAKE_CKPT=9/D5D538 FAKE_MINREC=9/EFFF7A8 FAKE_MINTLI=778
+check "min recovery point past the switch point of its timeline -> diverged (778)" 778 "$(local_effective_timeline)"
+FAKE_MINREC=9/EE1D338
+check "min recovery point at the switch point of its timeline -> follows 780" 780 "$(local_effective_timeline)"
+
 [ $fail -eq 0 ] && echo "ALL PASSED" || echo "$fail FAILED"
 exit $fail
