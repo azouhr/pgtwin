@@ -5381,9 +5381,20 @@ pgsql_demote() {
 
     rep_user=$(get_replication_user)
 
-    if ! pgsql_is_promoted; then
-        ocf_log info "PostgreSQL is already demoted"
+    if ! pgsql_is_running; then
+        ocf_log info "PostgreSQL is already demoted (not running)"
         return $OCF_SUCCESS
+    fi
+    # No answer is not "standby": a primary that hangs or has no free
+    # connection must not be reported as demoted while it still runs
+    local in_recovery
+    in_recovery=$(sql_local "SELECT pg_is_in_recovery()")
+    if [ "$in_recovery" != "f" ]; then
+        if [ "$in_recovery" = "t" ] || [ "$(controldata_field "Database cluster state")" != "in production" ]; then
+            ocf_log info "PostgreSQL is already demoted"
+            return $OCF_SUCCESS
+        fi
+        ocf_log warn "PostgreSQL does not answer, but its control file says primary: demoting it"
     fi
 
     ocf_log info "Demoting PostgreSQL to standby"
