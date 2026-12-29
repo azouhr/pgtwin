@@ -4186,6 +4186,44 @@ standby_start_stuck_at_invalid_wal() {
         sed -E 's/.* at ([0-9A-F]+\/[0-9A-F]+)$/\1/' | sort | uniq -c | awk '$1 >= 3 { found = 1 } END { exit !found }'
 }
 
+# Seconds the running operation has left, less a reserve of 25 s for its end.
+# SECONDS counts from the start of the agent, which is one operation.
+op_seconds_left() {
+    echo $(( ${OCF_RESKEY_CRM_meta_timeout:-120000} / 1000 - SECONDS - 25 ))
+}
+
+# First wait of pg_ctl: 60 s, less if the operation has less time left
+start_wait_first() {
+    local left
+    left=$(op_seconds_left)
+    [ "$left" -gt 60 ] && left=60
+    [ "$left" -lt 10 ] && left=10
+    echo "$left"
+}
+
+# Recovery after a crash can take longer than the first wait. Keep waiting while
+# the postmaster lives and the operation has time left. A standby whose WAL is
+# gone, or which fails at the same position again and again, never gets ready.
+wait_for_recovery() {
+    local next_check=0
+    ocf_log info "PostgreSQL is still in recovery, waiting up to $(op_seconds_left) s more (timeout of the start operation)"
+    while [ "$(op_seconds_left)" -gt 0 ]; do
+        pgsql_is_running || return 1
+        [ -n "$(sql_local "SELECT 1")" ] && return 0
+        if [ -f "${PGDATA}/standby.signal" ] && [ "$SECONDS" -ge "$next_check" ]; then
+            next_check=$(( SECONDS + 15 ))
+            standby_wal_missing_on_primary && return 1
+            standby_start_failed_for_missing_wal "$1" "$2" && return 1
+            standby_start_stuck_at_invalid_wal "$1" "$2" && return 1
+        fi
+        sleep 2
+    done
+    # the checks above take time: one last look
+    [ -n "$(sql_local "SELECT 1")" ] && return 0
+    ocf_log err "Recovery did not finish within the timeout of the start operation; raise it (op start timeout) to the longest crash recovery you expect"
+    return 1
+}
+
 pgsql_start() {
     local rc
 
@@ -4586,8 +4624,13 @@ Attempting automatic recovery (pg_rewind → pg_basebackup if safe)..."
     pgtwin_chown_pguser "$start_log" 2>/dev/null
     local pg_ctl_out
     pg_ctl_out=$(pgtwin_mktemp pg_ctl_start) || pg_ctl_out=/dev/null
-    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t 60 start" >"${pg_ctl_out}" 2>&1
+    # Recovery after a crash can take minutes: wait_for_recovery goes on as long
+    # as the operation allows (its timeout in the cluster configuration)
+    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -l ${start_log} -o '-c lc_messages=C' -w -t $(start_wait_first) start" >"${pg_ctl_out}" 2>&1
     rc=$?
+    if [ $rc -ne 0 ] && grep -q 'did not start in time' "${pg_ctl_out}" 2>/dev/null; then
+        wait_for_recovery "$log_snapshot" "$start_log" && rc=0
+    fi
     if [ $rc -ne 0 ]; then
         # pg_ctl's own errors (before the server writes to the start log)
         ocf_log err "pg_ctl start failed (rc=${rc}): $(grep -v '^waiting for server' "${pg_ctl_out}" | tail -n 3 | tr '\n' ' ')"
