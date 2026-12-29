@@ -103,6 +103,13 @@ pgdata_postmasters() {
     done
 }
 
+# Is PGDATA the working directory of this process? Yes if that cannot be read.
+pid_works_in_pgdata() {
+    local cwd
+    cwd=$(readlink "/proc/$1/cwd" 2>/dev/null) || return 0
+    [ "$cwd" = "${PGDATA}" ] || [ "$cwd" = "$(readlink -f "${PGDATA}" 2>/dev/null)" ]
+}
+
 # True if the PostgreSQL tool exists where the agent runs it (the container in
 # container mode, the host otherwise)
 # (a path is checked with -x, a name is looked up in PATH)
@@ -2819,7 +2826,10 @@ pgsql_is_running() {
         if [ -f "${PGDATA}/postmaster.pid" ]; then
             PID=$(head -n 1 "${PGDATA}/postmaster.pid")
             if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-                return 0
+                # After a crash the file stays and its PID may belong to any
+                # other process: a postmaster works in its data directory
+                pid_works_in_pgdata "$PID"
+                return $?
             fi
         fi
         return 1
@@ -4193,6 +4203,13 @@ pgsql_start() {
     if [ -n "${foreign_pm% }" ]; then
         ocf_exit_reason "A postmaster runs on ${PGDATA} (host PID ${foreign_pm% }) outside of what container_mode=${OCF_RESKEY_container_mode} looks at; stop it first (change container_mode only while the resource is stopped)"
         return $OCF_ERR_GENERIC
+    fi
+
+    # postmaster.pid of a crash whose PID now belongs to another process:
+    # PostgreSQL would refuse to start if that one runs as the same user
+    if ! container_mode_on && [ -f "${PGDATA}/postmaster.pid" ]; then
+        ocf_log info "Removing the postmaster.pid of an earlier crash (no postmaster runs on ${PGDATA})"
+        rm -f "${PGDATA}/postmaster.pid"
     fi
 
     # Check if basebackup is in progress from previous start attempt
