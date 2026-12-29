@@ -5243,16 +5243,18 @@ pgsql_promote() {
 
     # Promote using pg_ctl (it will remove standby.signal automatically)
     # Note: Do NOT manually remove standby.signal - pg_ctl promote handles it
-    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} promote" >/dev/null 2>&1
+    # Replay of WAL already received can take longer than the 60 s of pg_ctl
+    local promote_wait
+    promote_wait=$(op_seconds_left)
+    [ "$promote_wait" -ge 10 ] || promote_wait=10
+    run_as_pguser sh -c "${PGCTL} -D ${PGDATA} -w -t ${promote_wait} promote" >/dev/null 2>&1
     rc=$?
 
     if [ $rc -ne 0 ]; then
         ocf_log err "Failed to promote PostgreSQL (rc=$rc)"
-        # Check if standby.signal still exists (shouldn't happen but handle edge case)
-        if [ -f "${PGDATA}/standby.signal" ]; then
-            ocf_log info "standby.signal still exists, removing it manually"
-            rm -f "${PGDATA}/standby.signal"
-        fi
+        # Keep standby.signal: without it the next start would come up as a
+        # primary on the old timeline, without the checks of a promotion.
+        # PostgreSQL removes the file itself when the promotion completes.
         return $OCF_ERR_GENERIC
     fi
 
