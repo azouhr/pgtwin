@@ -18,6 +18,14 @@
 
 ### Fixed
 - Called by hand (`crm_resource --force-check`, `ocf-tester`) the agent did not find `.pgpass` and waited for a password.
+- **Rebuilding a standby could block every commit until the copy was complete** (dmkif, #24). The start of the standby also
+  returns when pg_basebackup has only begun; synchronous replication is now enabled only when the standby streams.
+- **A stale standby could be promoted when the old primary came back** (dmkif, #24): the peer was a cluster member, but its
+  PostgreSQL not up yet. The standby now waits until the peer answers. **If PostgreSQL on the peer never starts, there is no
+  primary until the standby is released by hand**: `QUICKSTART.md`, "A node that starts alone".
+- **A node whose data had split off stayed FAILED** instead of being rewound (dmkif, #24): a history file of a timeline that
+  does not descend from its own was taken for its future.
+- When pg_rewind fails, the log shows the end of its output, which names the reason; it was cut off after 20 lines.
 
 ## [1.8.9] - 2026-12-28
 

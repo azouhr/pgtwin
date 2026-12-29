@@ -1436,9 +1436,11 @@ only if nobody can have written after it:
   this node (an ordinary failover).
 
 In every other case (it was a standby, or a primary still waiting for its standby) it starts as standby, is no
-promotion candidate and logs "This node is alone ...". As soon as the other node joins, pgtwin compares timeline
-and WAL position and promotes the node with the newer data. If the node that was primary/async does not come
-back, decide whether its last commits may be lost, then
+promotion candidate and logs "This node is alone ...". As soon as the other node has joined and its PostgreSQL
+answers, pgtwin compares timeline and WAL position and promotes the node with the newer data. Until then there is
+no primary, also if the other node is back in the cluster but its PostgreSQL does not start (exception: the other
+node is recorded as not in sync, so its data is older). If the node that was primary/async does not come back, or
+its PostgreSQL cannot be started, decide whether its last commits may be lost, then
 
 ```bash
 crm_attribute -N <node> -n pgtwin-promote-alone-postgres-db -l reboot -v true

@@ -1407,8 +1407,8 @@ start_rebuild_standby() {
 #     cluster on this node: meanwhile the peer may have gone on alone, and its
 #     record of that is only in its own CIB.
 # Any other state (standby or primary/sync when it went down) is not eligible:
-# the peer may have been promoted later. Once the peer is a member again, the
-# data-state comparison decides. Operator override: alone_override_attr.
+# the peer may have been promoted later. Once the peer is a member again and its
+# PostgreSQL answers, the data-state comparison decides. Operator override: alone_override_attr.
 alone_ok_file() { echo "$(dirname "${PGDATA}")/.pgtwin_last_primary_async"; }
 streamed_flag() { echo "${HA_RSCTMP:-/run/resource-agents}/pgtwin-${OCF_RESOURCE_INSTANCE%%:*}.streamed"; }
 # This run of Pacemaker on this node: PID and start time of pacemakerd. "unknown"
@@ -3975,7 +3975,7 @@ local_cluster_state() {
 # when its walreceiver fetched the new history file later.
 # A primary (or a crashed primary) keeps its checkpoint timeline.
 local_effective_timeline() {
-    local cd tli cp_tli state min_tli h hex n pos ckpt minrec sw
+    local cd tli cp_tli own_tli state min_tli h hex n pos ckpt minrec sw
     cd=$(controldata)
     tli=$(controldata_field "Latest checkpoint's TimeLineID" "$cd")
     case "$tli" in ''|*[!0-9]*) return 1 ;; esac
@@ -3994,6 +3994,10 @@ local_effective_timeline() {
                 pos=${ckpt:-0}
                 [ -n "$minrec" ] && [ "$minrec" -gt "$pos" ] && pos=$minrec
             fi
+            # Descent is checked against the timeline of the data, not against the
+            # newest file accepted so far: two siblings can both descend from it
+            # (then the newest counts, as in PostgreSQL's recovery)
+            own_tli=$tli
             for h in "${PGDATA}"/pg_wal/*.history; do
                 [ -f "$h" ] || continue
                 hex=$(basename "$h" .history)
@@ -4002,8 +4006,8 @@ local_effective_timeline() {
                 [ "$n" -gt "$tli" ] || continue
                 # A history file lists every ancestor: without this node's timeline
                 # in it, timeline n does not descend from it
-                if ! awk -v t="$tli" '$1 == t { f = 1 } END { exit !f }' "$h" 2>/dev/null; then
-                    ocf_log warn "Timeline ${n} does not descend from this node's timeline ${tli}: diverged, not following timeline ${n}"
+                if ! awk -v t="$own_tli" '$1 == t { f = 1 } END { exit !f }' "$h" 2>/dev/null; then
+                    ocf_log warn "Timeline ${n} does not descend from this node's timeline ${own_tli}: diverged, not following timeline ${n}"
                     continue
                 fi
                 if [ -n "$pos" ]; then
@@ -5147,9 +5151,9 @@ pgsql_promote() {
 
     # Alone, and not primary/async when it went down: the peer may have newer data
     if promotion_alone_blocked; then
-        ocf_exit_reason "Alone in the cluster and not primary/async when it went down"
-        ocf_log err "Refusing promotion: the peer is not a cluster member and this node was not primary/async when it went down; the peer may have been promoted after it"
-        ocf_log err "The data-state comparison decides once the peer joins. To promote this node anyway: crm_attribute -N $(get_cluster_node_name) -n $(alone_override_attr) -l reboot -v true"
+        ocf_exit_reason "No data state from the peer, and not primary/async when it went down"
+        ocf_log err "Refusing promotion: the peer is not a cluster member or gives no data state yet, and this node was not primary/async when it went down; the peer may have been promoted after it"
+        ocf_log err "The data-state comparison decides once the peer's PostgreSQL answers. To promote this node anyway: crm_attribute -N $(get_cluster_node_name) -n $(alone_override_attr) -l reboot -v true"
         return $OCF_ERR_GENERIC
     fi
 
@@ -5968,7 +5972,7 @@ recover_standby() {
                 return 0
             else
                 ocf_log warn "pg_rewind failed with exit code $rc"
-                ocf_log warn "pg_rewind output: $(head -20 "${rewind_log}" 2>/dev/null)"
+                ocf_log warn "pg_rewind output: $(tail -20 "${rewind_log}" 2>/dev/null)"
                 ocf_log warn "Falling back to full basebackup"
             fi
         fi

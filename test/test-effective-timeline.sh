@@ -58,5 +58,12 @@ printf '731\t2/104E9268\tno recovery target specified\n\n732\t2/10523688\tno rec
 FAKE_STATE="shut down in recovery" FAKE_TLI=733 FAKE_CKPT=2/1051F968 FAKE_MINREC=2/1051F9E0 FAKE_MINTLI=733
 check "sibling timeline -> stays on its own (733)" 733 "$(local_effective_timeline)"
 
+# both siblings descend from this node's timeline (last restartpoint still on 732): the newest counts
+rm -f "$PGDATA"/pg_wal/*.history
+printf '732\t2/1051F828\tno recovery target specified\n' > "$PGDATA/pg_wal/000002DD.history"
+printf '732\t2/10523688\tno recovery target specified\n' > "$PGDATA/pg_wal/000002DE.history"
+FAKE_STATE="in archive recovery" FAKE_TLI=732 FAKE_CKPT=2/10400000 FAKE_MINREC=2/10500000 FAKE_MINTLI=732
+check "two siblings descend from this node's timeline -> the newest (734)" 734 "$(local_effective_timeline)"
+
 [ $fail -eq 0 ] && echo "ALL PASSED" || echo "$fail FAILED"
 exit $fail
