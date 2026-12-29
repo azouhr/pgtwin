@@ -3461,8 +3461,20 @@ pgsql_monitor() {
     fi
     pgtwin_need REP_CREDS CLUSTER_XML NODE_NAMES PEER ATTRS
 
+    # No answer is not "standby": when all connections are taken, SELECT 1 above
+    # may pass and the next query fail. Reporting a running primary as
+    # unpromoted makes Pacemaker demote it. If PostgreSQL stays without an
+    # answer, the SELECT 1 of the next monitor fails and reports that.
+    if [ -z "${PGLOCAL_AT:-}" ]; then
+        PGLOCAL_RECOVERY=$(sql_local "SELECT pg_is_in_recovery()")
+        if [ -z "$PGLOCAL_RECOVERY" ] && [ "$(controldata_field "Database cluster state")" = "in production" ]; then
+            ocf_log warn "PostgreSQL gave no answer about its role, its control file says primary: checks skipped in this monitor"
+            return $OCF_RUNNING_PROMOTED
+        fi
+    fi
+
     # Check if promoted or unpromoted
-    if [ "${PGLOCAL_RECOVERY:-}" = "f" ] || { [ -z "${PGLOCAL_AT:-}" ] && pgsql_is_promoted; }; then
+    if [ "${PGLOCAL_RECOVERY:-}" = "f" ]; then
         # Rule 2 (doc/DESIGN_STALL_SAFE_SYNC.md): a primary that has no standby
         # and finds the peer as primary on a higher timeline is the stale one
         # (it stalled or was cut off while the peer was promoted). Stop serving
