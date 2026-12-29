@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Added
+- **`mode=checkpoint`: checkpoint before a planned move** (optional). A second, small resource with the same agent runs a
+  `CHECKPOINT` before the VIP stops, so that the changed pages are written while clients can still write. Lab, 585 MB of
+  changed pages on a disk with 40 MB/s: 6.5-7.6 s without writes instead of 22.5 s. Without this resource nothing
+  changes. Install the new agent on all nodes before adding it. `QUICKSTART.md`, "Checkpoint before a planned move".
+
 ### Documentation
 - `QUICKSTART.md`, "Connection cut, both sides alive": how an operator chooses the side that goes on. The other side must be
   powered off before the connection returns; left running or only stopped, it fenced the new primary (lab).

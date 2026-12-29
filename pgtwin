@@ -287,6 +287,7 @@ pgtwin_newest_backup() {
 # Defaults
 
 OCF_RESKEY_pgdata_default="/var/lib/pgsql/data"
+OCF_RESKEY_mode_default="database"
 OCF_RESKEY_pghost_default=""
 OCF_RESKEY_pgport_default="5432"
 OCF_RESKEY_pguser_default="postgres"
@@ -316,6 +317,7 @@ OCF_RESKEY_container_image_default=""
 OCF_RESKEY_container_mounts_default=""
 
 : ${OCF_RESKEY_pgdata=${OCF_RESKEY_pgdata_default}}
+: ${OCF_RESKEY_mode=${OCF_RESKEY_mode_default}}
 : ${OCF_RESKEY_pghost=${OCF_RESKEY_pghost_default}}
 : ${OCF_RESKEY_pgport=${OCF_RESKEY_pgport_default}}
 : ${OCF_RESKEY_pguser=${OCF_RESKEY_pguser_default}}
@@ -401,11 +403,12 @@ fi
 # unaligned and without headers (-At).
 #
 # sql_local <query> [<psql option>...]: this node, through the socket. Errors of
-# psql are not shown; the exit code tells.
+# psql are not shown; the exit code tells. SQL_TIME_LIMIT (seconds) ends a psql
+# that gets no answer.
 sql_local() {
     local query="$1"
     shift
-    run_as_pguser "${PSQL}" -X -p "${OCF_RESKEY_pgport}" -d postgres "$@" -Atc "$query" 2>/dev/null
+    run_as_pguser ${SQL_TIME_LIMIT:+timeout -k 1 "${SQL_TIME_LIMIT}"} "${PSQL}" -X -p "${OCF_RESKEY_pgport}" -d postgres "$@" -Atc "$query" 2>/dev/null
 }
 
 # sql_remote <host> <user> <query> [<connect timeout in s>]: another node or the
@@ -469,6 +472,24 @@ Path to PostgreSQL data directory
 </longdesc>
 <shortdesc lang="en">PostgreSQL data directory</shortdesc>
 <content type="string" default="${OCF_RESKEY_pgdata_default}" />
+</parameter>
+
+<parameter name="mode" unique="0">
+<longdesc lang="en">
+What this resource does:
+
+database (default): manages PostgreSQL.
+checkpoint: a small helper next to the database resource, not a clone. It never
+starts or stops PostgreSQL. Its stop runs a CHECKPOINT on the primary, and an
+order constraint lets the VIP wait for it. In a planned move the changed pages
+are then written while clients can still write, not after the VIP is gone. It
+needs the same pgdata, pgport, pguser, pg_bindir, container_mode and
+container_name as the database resource. The checkpoint ends 10 s before the
+timeout of the stop operation at the latest; the stop always succeeds. Set
+resource-stickiness=0 for it (QUICKSTART, "Checkpoint before a planned move").
+</longdesc>
+<shortdesc lang="en">database or checkpoint</shortdesc>
+<content type="string" default="${OCF_RESKEY_mode_default}" />
 </parameter>
 
 <parameter name="pghost" unique="0">
@@ -6830,7 +6851,102 @@ pgsql_validate() {
 }
 
 #######################################################################
+# mode=checkpoint
+#
+# A second resource with this agent, colocated with the primary. Pacemaker
+# stops the VIP before the demote, so the checkpoint of the demote runs while
+# nobody can write (lab, 585 MB of changed pages, 40 MB/s: 22 s without
+# writes). The VIP waits for the stop of this resource instead, which runs the
+# checkpoint while the primary still works. "Running" only means that the marker
+# exists: these functions never report the state of PostgreSQL.
+
+checkpoint_marker() { echo "${HA_RSCTMP:-/run/resource-agents}/pgtwin-${OCF_RESOURCE_INSTANCE%%:*}.checkpoint"; }
+
+# A query with a hard time limit. Never starts a container, as run_as_pguser
+# would do for one that is not running.
+checkpoint_sql() {
+    local secs="$1" query="$2"
+    if container_mode_on; then
+        type pgtwin_container_is_running >/dev/null 2>&1 && pgtwin_container_is_running || return 1
+    fi
+    SQL_TIME_LIMIT="$secs" sql_local "$query"
+}
+
+# Is there a standby to move to? Only then the VIP may wait. The walsender of a
+# standby that was cut off stays listed until wal_sender_timeout: one whose
+# name is that of a node outside of the cluster membership does not count.
+# Returns 0 yes, 1 no standby, 2 not a primary or no answer.
+checkpoint_standby_streams() {
+    local answer apps app members line gone=" "
+    answer=$(checkpoint_sql 3 "SELECT 'primary' WHERE NOT pg_is_in_recovery() UNION ALL SELECT 'app ' || application_name FROM pg_stat_replication WHERE state = 'streaming' AND ${STANDBYS_ONLY}") || return 2
+    grep -qx primary <<< "$answer" || return 2
+    apps=$(sed -n 's/^app //p' <<< "$answer")
+    members=$(crm_node -l 2>/dev/null)
+    while read -r _ line; do
+        [ -n "$line" ] && [ "${line##* }" != "member" ] && gone="${gone}$(node_app_name "${line%% *}") "
+    done <<< "$members"
+    while IFS= read -r app; do
+        [ -n "$app" ] || continue
+        case "$gone" in *" ${app} "*) ;; *) return 0 ;; esac
+    done <<< "$apps"
+    return 1
+}
+
+checkpoint_stop() {
+    local marker secs start rc
+    marker=$(checkpoint_marker)
+    [ -e "$marker" ] || return $OCF_SUCCESS
+    rm -f "$marker"
+    checkpoint_standby_streams
+    case $? in
+        1) ocf_log info "Early checkpoint skipped: no standby streams from this node"; return $OCF_SUCCESS ;;
+        2) ocf_log info "Early checkpoint skipped: PostgreSQL does not answer as primary"; return $OCF_SUCCESS ;;
+    esac
+    secs=$(( ${OCF_RESKEY_CRM_meta_timeout:-20000} / 1000 - SECONDS - 10 ))
+    [ "$secs" -ge 1 ] || secs=1
+    start=$SECONDS
+    checkpoint_sql "$secs" "CHECKPOINT" >/dev/null
+    rc=$?
+    if [ $rc -eq 0 ]; then
+        ocf_log info "Early checkpoint done in $((SECONDS - start)) s, the VIP can go"
+    else
+        ocf_log warn "Early checkpoint not finished after $((SECONDS - start)) s (limit ${secs} s, rc=${rc}): going on, the demote waits for the rest"
+    fi
+    # Never an error: a failed stop would fence this node
+    return $OCF_SUCCESS
+}
+
+checkpoint_main() {
+    case "$1" in
+        start)
+            : > "$(checkpoint_marker)" || return $OCF_ERR_GENERIC
+            return $OCF_SUCCESS ;;
+        stop)
+            checkpoint_stop ;;
+        monitor|status)
+            [ -e "$(checkpoint_marker)" ] && return $OCF_SUCCESS
+            return $OCF_NOT_RUNNING ;;
+        validate-all|reload-agent)
+            return $OCF_SUCCESS ;;
+        promote|demote|notify)
+            ocf_log err "mode=checkpoint is a plain resource, not a clone"
+            return $OCF_ERR_CONFIGURED ;;
+        *)
+            return $OCF_ERR_UNIMPLEMENTED ;;
+    esac
+}
+
+#######################################################################
 # Main
+
+# A typing error in mode must not end in a second resource that manages the
+# same PostgreSQL. The stop succeeds: nothing was started with it.
+case "$__OCF_ACTION:${OCF_RESKEY_mode}" in
+meta-data:*|usage:*|help:*|*:database|*:checkpoint) ;;
+stop:*) exit $OCF_SUCCESS ;;
+*)  ocf_exit_reason "Invalid mode '${OCF_RESKEY_mode}': database or checkpoint"
+    exit $OCF_ERR_CONFIGURED ;;
+esac
 
 # Private temp directory for this run (see pgtwin_tmpdir_init); not needed
 # for meta-data, which may run without root
@@ -6846,6 +6962,14 @@ meta-data|usage|help) ;;
             pgtwin_clear_path "$statelink"
         done ;;
 esac
+
+if [ "${OCF_RESKEY_mode}" = "checkpoint" ]; then
+    case "$__OCF_ACTION" in
+    meta-data|usage|help) ;;
+    *)  checkpoint_main "$__OCF_ACTION"
+        exit $? ;;
+    esac
+fi
 
 case "$__OCF_ACTION" in
 meta-data)	meta_data

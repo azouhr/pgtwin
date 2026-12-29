@@ -836,6 +836,8 @@ sudo crm configure order promote-before-vip Mandatory: postgres-clone:promote vi
 sudo crm configure order vip-stop-before-demote Mandatory: vip:stop postgres-clone:demote \
      symmetrical=false
 
+# Optional: checkpoint before a planned move, see "Checkpoint before a planned move"
+
 # Prefer node 1 as primary
 sudo crm configure location postgres-on-pg1 postgres-clone role=Promoted 100: pg1
 sudo crm configure location postgres-on-pg2 postgres-clone role=Promoted 50: pg2
@@ -988,6 +990,50 @@ A move takes about 8 s in our lab, of which PostgreSQL needs about 100 disk sync
 promotion). On a disk with slow syncs it takes longer: with 60 ms instead of 12 ms per sync it was 12-13 s. In the lab
 the cause was TRIM on the SSD of the virtualization host (btrfs with `discard=async`). If moves vary, compare `sync=` and
 `total=` of the "checkpoint complete" lines in the PostgreSQL log.
+
+### Checkpoint before a planned move
+
+The VIP stops before the demote, and the demote writes all changed pages before PostgreSQL stops. With many changed pages
+or a slow disk that is most of the time without writes. A small second resource with the same agent does this work first:
+Pacemaker stops it before the VIP, and its stop runs a `CHECKPOINT` while clients can still write. The database stays
+promoted meanwhile. It works for `crm resource move`, `crm node standby` and a cluster stop on the primary.
+
+**Install the new pgtwin on all cluster nodes first.** An older pgtwin does not know `mode` and would take this resource
+for a second database.
+
+```bash
+grep -c 'checkpoint_main' /usr/lib/ocf/resource.d/heartbeat/pgtwin    # on every node, must not be 0
+
+sudo crm configure <<'EOF'
+primitive postgres-checkpoint ocf:heartbeat:pgtwin \
+  params mode=checkpoint pgdata="/var/lib/pgsql/data" pgport=5432 \
+  op start timeout=20s interval=0 \
+  op stop timeout=60s interval=0 \
+  meta resource-stickiness=0
+colocation checkpoint-with-primary inf: postgres-checkpoint postgres-clone:Promoted
+order checkpoint-before-vip-stop Mandatory: postgres-checkpoint:stop vip:stop symmetrical=false
+commit
+EOF
+```
+
+- **`resource-stickiness=0` is required.** Otherwise this resource adds to the score of the current primary, and a primary
+  that lost its gateway may keep its role (see "How resource placement works").
+- `pgdata`, `pgport`, `pguser`, `pg_bindir`, `container_mode` and `container_name` must be those of the database resource.
+- The checkpoint may take as long as the timeout of the stop less 10 s (here 50 s). After that the move goes on and the
+  demote waits for the rest, as without this resource. The stop never fails.
+- It is skipped if no standby streams from this node, or if PostgreSQL does not answer (3 s).
+- To remove it: `crm resource stop postgres-checkpoint`, then delete the two constraints and the primitive.
+
+Lab, bare metal, PG17, 585 MB of changed pages, time without writes at the move (2026-12-29):
+
+| Disk | Without | With this resource |
+|---|---|---|
+| 1 GB/s | 7.5-8.7 s | 6.5-8.6 s |
+| 40 MB/s | 22.4-22.6 s | 6.5-7.6 s |
+| 20 MB/s | 38.6 s | 7.5 s |
+
+The checkpoint itself loads the disk. On the slow disks single commits waited for several seconds while it ran, up to 7.7 s
+at 40 MB/s and 11.6 s at 20 MB/s. On fast disks there is little to gain. Not tested in container mode.
 
 ### Check Replication Lag
 
