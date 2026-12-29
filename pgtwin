@@ -2353,7 +2353,6 @@ check_disk_space_for_basebackup() {
     local required_space_mb=0
     local available_space_mb=0
     local actual_disk_usage_mb=0
-    local backup_multiplier=1
 
     ocf_log info "Checking disk space before pg_basebackup (backup_mode=${OCF_RESKEY_backup_before_basebackup})"
 
@@ -2376,18 +2375,11 @@ check_disk_space_for_basebackup() {
         actual_disk_usage_mb=$(estimate_size_from_primary "${primary_host}")
     fi
 
-    # Calculate required space based on backup mode
-    if [ "${OCF_RESKEY_backup_before_basebackup}" = "true" ]; then
-        # Backup mode: need space for old backup + new basebackup
-        backup_multiplier=2
-        required_space_mb=$((actual_disk_usage_mb * backup_multiplier))
-        ocf_log info "Backup mode enabled: require ${backup_multiplier}× disk usage = ${required_space_mb}MB"
-    else
-        # No backup mode: only need space for new basebackup
-        backup_multiplier=1
-        required_space_mb=$((actual_disk_usage_mb * backup_multiplier))
-        ocf_log info "No-backup mode: require ${backup_multiplier}× disk usage = ${required_space_mb}MB"
-    fi
+    # Room for the new copy. The old data is only renamed (backup mode) and stays
+    # where it is: the free space that df reports is already without it. Asking
+    # for twice the size refused every rebuild once PGDATA used about 31% of the
+    # disk, and the standby stayed away until somebody made room.
+    required_space_mb=$actual_disk_usage_mb
 
     # Add safety margin of 10% for WAL growth during basebackup
     local safety_margin_mb=$((required_space_mb / 10))
@@ -2402,7 +2394,7 @@ check_disk_space_for_basebackup() {
         return 1
     fi
 
-    ocf_log info "Disk space check: actual_usage=${actual_disk_usage_mb}MB, multiplier=${backup_multiplier}x, safety=+${safety_margin_mb}MB, required=${required_space_mb}MB, available=${available_space_mb}MB"
+    ocf_log info "Disk space check: actual_usage=${actual_disk_usage_mb}MB, safety=+${safety_margin_mb}MB, required=${required_space_mb}MB, available=${available_space_mb}MB"
 
     if [ "$available_space_mb" -lt "$required_space_mb" ]; then
         ocf_log err "Insufficient disk space for pg_basebackup! Required: ${required_space_mb}MB, Available: ${available_space_mb}MB (backup_mode=${OCF_RESKEY_backup_before_basebackup})"

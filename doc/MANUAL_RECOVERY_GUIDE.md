@@ -198,7 +198,7 @@ crm node standby psql2
 # 2. Stop PostgreSQL
 sudo -u postgres pg_ctl stop -D /var/lib/pgsql/data
 
-# 3. Check disk space (need 2x current data size if backup enabled)
+# 3. Check disk space (free space needed: current data size + 10%, the kept old data not counted)
 df -h /var/lib/pgsql/data
 
 # 4. Backup current data (OPTIONAL, for safety)
